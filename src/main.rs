@@ -316,6 +316,8 @@ fn run(verbose: bool) -> Result<()> {
         preferred_output_id: preferred_output_id.or_else(|| output_id.clone()),
         current_output_id: output_id,
         aec_enabled: true,
+        auto_volume: cfg.auto_volume,
+        noise: cfg.noise,
         mic_active: false,
         partner: match (cfg.partner_id, cfg.partner_name.clone()) {
             (Some(_), name) => partner::PartnerState::Paired { name: name.unwrap_or_default(), online: false },

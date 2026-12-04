@@ -21,10 +21,10 @@ const ROW_H: f32 = 30.;
 const SEP_H: f32 = 9.;
 const FLY_W: f32 = 300.;
 const GAP: f32 = 2.;
-/// Open, Microphone, Speaker, Output, Partner, Echo cancellation, Start with Windows, Help, Exit;
-/// one more row ("Update to …") while a newer release exists.
-const MENU_ROWS: f32 = 9.;
-const MENU_H: f32 = 2. * PAD + MENU_ROWS * ROW_H + 4. * SEP_H;
+/// Open | Microphone, Speaker, Output | Partner | Echo cancellation, Noise suppression, Auto volume
+/// | Start with Windows | Help, Exit; one more row ("Update to …") while a newer release exists.
+const MENU_ROWS: f32 = 11.;
+const MENU_H: f32 = 2. * PAD + MENU_ROWS * ROW_H + 5. * SEP_H;
 
 const GITHUB_URL: &str = "https://github.com/Gruffuss/RoomMic";
 
@@ -33,6 +33,7 @@ enum Sub {
     Mic,
     Speaker,
     Output,
+    Noise,
     Help,
 }
 
@@ -44,6 +45,9 @@ struct Snapshot {
     speaker: Option<String>,
     output: Option<String>,
     aec: bool,
+    auto_volume: bool,
+    noises: Vec<Choice>,
+    noise: Option<String>,
     autostart: bool,
     partner: crate::partner::PartnerState,
     /// The newer release's tag, once a check found one.
@@ -62,6 +66,9 @@ impl Snapshot {
             speaker: st.preferred_speaker_id.clone(),
             output: st.preferred_output_id.clone(),
             aec: st.aec_enabled,
+            auto_volume: st.auto_volume,
+            noises: controls::noise_choices(),
+            noise: Some(st.noise.to_string()),
             autostart,
             partner: st.partner.clone(),
             update: crate::update::AVAILABLE.lock().unwrap().clone(),
@@ -74,6 +81,7 @@ impl Snapshot {
             Sub::Mic => (&self.mics, &self.mic),
             Sub::Speaker => (&self.speakers, &self.speaker),
             Sub::Output => (&self.outputs, &self.output),
+            Sub::Noise => (&self.noises, &self.noise),
             Sub::Help => {
                 return vec![("GitHub".into(), false)];
             }
@@ -258,7 +266,7 @@ impl Render for TrayMenu {
                 });
             })
         };
-        let sub_row = |id: &'static str, label: &'static str, sub: Sub, row_y: f32| {
+        let sub_row = |id: &'static str, label: SharedString, sub: Sub, row_y: f32| {
             row(id, p)
                 .pl(px(30.))
                 .when(open_sub == Some(sub), |d| d.bg(c(p.hover)))
@@ -288,9 +296,9 @@ impl Render for TrayMenu {
                     })),
             )
             .child(separator(p))
-            .child(sub_row("mic", "Microphone", Sub::Mic, y(1., 1.)))
-            .child(sub_row("speaker", "Speaker (loopback)", Sub::Speaker, y(2., 1.)))
-            .child(sub_row("output", "Output", Sub::Output, y(3., 1.)))
+            .child(sub_row("mic", "Microphone".into(), Sub::Mic, y(1., 1.)))
+            .child(sub_row("speaker", "Speaker (loopback)".into(), Sub::Speaker, y(2., 1.)))
+            .child(sub_row("output", "Output".into(), Sub::Output, y(3., 1.)))
             .child(separator(p))
             .child({
                 // Who you are paired with and whether their RoomMic is linked; opens the window at the Partner card.
@@ -328,6 +336,21 @@ impl Render for TrayMenu {
                         this.close_all(window, cx);
                     })),
             )
+            .child({
+                let level = controls::selected_label(&s.noises, s.noise.as_deref());
+                sub_row("noise", format!("Noise suppression: {level}").into(), Sub::Noise, y(6., 3.))
+            })
+            .child(
+                row("auto_volume", p)
+                    .child(check_col(s.auto_volume, p))
+                    .child("Auto volume")
+                    .on_hover(hover(None, 0.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        controls::set_auto_volume(&this.shared.cmd_tx, &this.shared.state, !this.shared.snap.auto_volume);
+                        this.close_all(window, cx);
+                    })),
+            )
+            .child(separator(p))
             .child(
                 row("autostart", p)
                     .child(check_col(s.autostart, p))
@@ -353,7 +376,7 @@ impl Render for TrayMenu {
                         })),
                 )
             })
-            .child(sub_row("help", "Help", Sub::Help, y(7. + s.update.is_some() as u8 as f32, 4.)))
+            .child(sub_row("help", "Help".into(), Sub::Help, y(9. + s.update.is_some() as u8 as f32, 5.)))
             .child(
                 row("exit", p)
                     .pl(px(30.))
@@ -383,6 +406,7 @@ impl Flyout {
             Sub::Mic => choose(&s.mics, &s.mic, controls::select_mic),
             Sub::Speaker => choose(&s.speakers, &s.speaker, controls::select_speaker),
             Sub::Output => choose(&s.outputs, &s.output, controls::select_output),
+            Sub::Noise => choose(&s.noises, &s.noise, controls::select_noise),
             Sub::Help => cx.open_url(GITHUB_URL),
         }
     }

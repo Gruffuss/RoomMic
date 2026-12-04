@@ -2,8 +2,7 @@
 
 pub mod align;
 
-use anyhow::Result;
-use sonora::config::{EchoCanceller, NoiseSuppression};
+use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// Frame size in samples at 48kHz (10ms).
@@ -26,13 +25,11 @@ pub struct AecProcessor {
 }
 
 /// `high_pass`: only the first canceller filters; filtering twice cost the
-/// own voice (keeps_near_end_voice: 0.47 -> 0.50). `denoise`: WebRTC's noise
-/// suppressor, on the last canceller only: the mic is captured raw, without
-/// whatever Windows or its driver did to the hiss (his floor rose ~30 dB).
-fn canceller(high_pass: bool, denoise: bool) -> AudioProcessing {
+/// own voice (keeps_near_end_voice: 0.47 -> 0.50).
+fn canceller(high_pass: bool) -> AudioProcessing {
     let mono = StreamConfig::new(SAMPLE_RATE as u32, NUM_CHANNELS as u16);
     AudioProcessing::builder()
-        .config(Config { echo_canceller: Some(EchoCanceller { enforce_high_pass_filtering: high_pass, ..Default::default() }), noise_suppression: denoise.then(NoiseSuppression::default), ..Default::default() })
+        .config(Config { echo_canceller: Some(EchoCanceller { enforce_high_pass_filtering: high_pass, ..Default::default() }), ..Default::default() })
         .capture_config(mono)
         .render_config(mono)
         .build()
@@ -49,13 +46,13 @@ fn cancel(apm: &mut AudioProcessing, mic: &[f32], reference: &[f32], render_out:
 }
 
 impl AecProcessor {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            speaker: canceller(true, false),
-            partner: canceller(false, true),
+    pub fn new() -> Self {
+        Self {
+            speaker: canceller(true),
+            partner: canceller(false),
             render_out: vec![0.0; FRAME_SIZE],
             mid: vec![0.0; FRAME_SIZE],
-        })
+        }
     }
 
     /// Process one 10ms frame. All slices are exactly FRAME_SIZE samples.
@@ -73,6 +70,62 @@ impl AecProcessor {
     }
 }
 
+/// Noise suppression choices, by index: what `noise` settings mean.
+pub const NOISE_LEVELS: [&str; 5] = ["Off", "Low", "Moderate", "High", "Very high"];
+/// Moderate: the mic is captured raw, without whatever Windows or its
+/// driver did to the hiss (his floor rose ~30 dB).
+pub const DEFAULT_NOISE: u8 = 2;
+
+/// After both cancellers: WebRTC's noise suppressor, then its adaptive gain
+/// with a limiter (auto volume), in WebRTC's own order. A unit of their own,
+/// so switching either never restarts a canceller. Placement measured
+/// 2026-12-04 against the suppressor inside the partner canceller (WebRTC's
+/// place, noise estimated before the echo is removed): every difference
+/// within 1.6 dB on three recordings.
+pub struct Cleanup {
+    apm: AudioProcessing,
+    noise: u8,
+    auto_volume: bool,
+}
+
+impl Cleanup {
+    pub fn new(noise: u8, auto_volume: bool) -> Self {
+        let mono = StreamConfig::new(SAMPLE_RATE as u32, NUM_CHANNELS as u16);
+        let apm = AudioProcessing::builder().config(Self::config(noise, auto_volume)).capture_config(mono).render_config(mono).build();
+        Self { apm, noise, auto_volume }
+    }
+
+    fn config(noise: u8, auto_volume: bool) -> Config {
+        let level = [NoiseSuppressionLevel::Low, NoiseSuppressionLevel::Moderate, NoiseSuppressionLevel::High, NoiseSuppressionLevel::VeryHigh];
+        Config {
+            noise_suppression: noise.checked_sub(1).and_then(|i| level.get(i as usize)).map(|&level| NoiseSuppression { level, ..Default::default() }),
+            gain_controller2: auto_volume.then(|| GainController2 { adaptive_digital: Some(AdaptiveDigital::default()), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_noise(&mut self, noise: u8) {
+        self.noise = noise;
+        self.apm.apply_config(Self::config(noise, self.auto_volume));
+    }
+
+    pub fn set_auto_volume(&mut self, on: bool) {
+        self.auto_volume = on;
+        self.apm.apply_config(Self::config(self.noise, on));
+    }
+
+    /// One FRAME_SIZE frame, in place.
+    pub fn process(&mut self, frame: &mut [f32]) {
+        if self.noise == 0 && !self.auto_volume {
+            return;
+        }
+        let input = frame.to_vec();
+        if let Err(e) = self.apm.process_capture_f32(&[&input], &mut [frame]) {
+            eprintln!("[aec] cleanup error: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Diagnostic replay of a ROOMMIC_RECORD folder through the engine's path
@@ -87,7 +140,8 @@ mod tests {
         };
         let (raw, spk, par) = (load("mic"), load("speaker"), load("partner"));
         let n = raw.len().min(spk.len()).min(par.len()) / FRAME_SIZE;
-        let mut p = AecProcessor::new().unwrap();
+        let mut p = AecProcessor::new();
+        let mut cleanup = Cleanup::new(DEFAULT_NOISE, false);
         let mut hold = align::MicHold::new();
         let mut out = vec![0.0f32; FRAME_SIZE];
         let db = |e: f64| 10.0 * (e / 48000.0 + 1e-20).log10();
@@ -102,6 +156,7 @@ mod tests {
             if p.process_frame(&raw[r.clone()], &spk[r.clone()], &par[r.clone()], &mut hold, &mut out) != 0 {
                 println!("{:6.1}s hold -> {:.1} ms", f as f32 / 100.0, hold.hold_ms());
             }
+            cleanup.process(&mut out);
             let mic = &p.mid;
             if let Some([h, o]) = dump.as_mut() {
                 use std::io::Write;
@@ -223,17 +278,19 @@ mod tests {
         }
     }
 
-    /// The engine's path: the measured mic hold, then the cancellers.
+    /// The engine's path: the measured mic hold, the cancellers, the cleanup.
     fn run_held(mic: &[f32], speaker: &[f32], partner: &[f32]) -> (Vec<f32>, Vec<usize>) {
-        let mut p = AecProcessor::new().unwrap();
+        let mut p = AecProcessor::new();
+        let mut cleanup = Cleanup::new(DEFAULT_NOISE, false);
         let mut hold = align::MicHold::new();
         let mut out = vec![0f32; mic.len()];
         let mut moved = Vec::new();
         for f in 0..mic.len() / FRAME_SIZE {
             let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            if p.process_frame(&mic[r.clone()], &speaker[r.clone()], &partner[r.clone()], &mut hold, &mut out[r]) != 0 {
+            if p.process_frame(&mic[r.clone()], &speaker[r.clone()], &partner[r.clone()], &mut hold, &mut out[r.clone()]) != 0 {
                 moved.push(f * FRAME_SIZE);
             }
+            cleanup.process(&mut out[r]);
         }
         (out, moved)
     }
@@ -272,6 +329,58 @@ mod tests {
         assert!(db >= 10.0, "hiss only {db:.1} dB below the mic");
     }
 
+    /// A 150 Hz voice with 20 harmonics in 5 Hz syllables, at `amp`.
+    fn voice(n: usize, amp: f32) -> Vec<f32> {
+        let tau = 2.0 * std::f32::consts::PI;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                amp * (1..=20).map(|k| (tau * 150.0 * k as f32 * t).sin() / k as f32).sum::<f32>() * (tau * 2.5 * t).sin().abs()
+            })
+            .collect()
+    }
+
+    fn auto_volume(x: &[f32]) -> Vec<f32> {
+        let mut a = Cleanup::new(0, true);
+        let mut out = x.to_vec();
+        for f in out.chunks_exact_mut(FRAME_SIZE) {
+            a.process(f);
+        }
+        out
+    }
+
+    /// Steady hiss under 1 s talk bursts, at each noise level (0 = off):
+    /// dB of hiss removed in the last second.
+    fn hiss_removed(level: u8) -> f64 {
+        let n = 8 * SAMPLE_RATE;
+        let (hiss, v) = (noise(11, n), noise(12, n));
+        let mic: Vec<f32> = (0..n).map(|i| 0.01 * hiss[i] + if (i / SAMPLE_RATE) % 2 == 0 { 0.3 * v[i] } else { 0.0 }).collect();
+        let mut c = Cleanup::new(level, false);
+        let mut out = mic.clone();
+        out.chunks_exact_mut(FRAME_SIZE).for_each(|f| c.process(f));
+        let r = 7 * SAMPLE_RATE + SAMPLE_RATE / 4..8 * SAMPLE_RATE;
+        10.0 * (energy(&mic[r.clone()]) / energy(&out[r])).log10()
+    }
+
+    #[test]
+    fn noise_levels_remove_more_as_they_rise() {
+        let db: Vec<f64> = (0..=4).map(hiss_removed).collect();
+        assert!(db.windows(2).all(|w| w[1] > w[0] + 1.0), "removed per level off..very high: {db:.1?}");
+    }
+
+    /// Quiet speech comes up; loud speech is not pushed into clipping.
+    #[test]
+    fn auto_volume_raises_quiet_speech() {
+        let n = 10 * SAMPLE_RATE;
+        let last = 8 * SAMPLE_RATE..n;
+        let quiet = voice(n, 0.01);
+        let up = 10.0 * (energy(&auto_volume(&quiet)[last.clone()]) / energy(&quiet[last.clone()])).log10();
+        assert!(up >= 10.0, "quiet speech raised only {up:.1} dB");
+        let loud = auto_volume(&voice(n, 0.5));
+        let peak = loud[last].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak <= 1.0, "loud speech peaks at {peak}");
+    }
+
     #[test]
     fn keeps_near_end_voice() {
         let n = 16 * SAMPLE_RATE;
@@ -279,14 +388,7 @@ mod tests {
         // Speech-like, not steady noise: the noise suppressor removes steady
         // noise by design (0.231 kept); on real speech it changed his voice
         // by -0.2 dB (rec-noraw) and 0.0 dB (rec4).
-        // A 150 Hz voice with 20 harmonics, in 5 Hz syllables.
-        let v: Vec<f32> = (0..n)
-            .map(|i| {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let tau = 2.0 * std::f32::consts::PI;
-                (1..=20).map(|k| (tau * 150.0 * k as f32 * t).sin() / k as f32).sum::<f32>() * (tau * 2.5 * t).sin().abs()
-            })
-            .collect();
+        let v = voice(n, 1.0);
         // Seconds 0-1 of every 4: partner talks; seconds 2-3: own voice only.
         let gate = |i: usize, on_first_half: bool| ((i / SAMPLE_RATE) % 4 < 2) == on_first_half;
         let p: Vec<f32> = (0..n).map(|i| if gate(i, true) { 0.3 * p[i] } else { 0.0 }).collect();

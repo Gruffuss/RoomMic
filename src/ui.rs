@@ -34,6 +34,9 @@ struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(svg) = voice_svg(path) {
+            return Ok(Some(Cow::Borrowed(svg.as_bytes())));
+        }
         if let Some(stroke) = path.strip_prefix("wave/") {
             return Ok(Some(Cow::Owned(wave_svg(stroke).into_bytes())));
         }
@@ -155,6 +158,8 @@ struct Snapshot {
     speaker: Option<String>,
     output: Option<String>,
     aec: bool,
+    auto_volume: bool,
+    noise: Option<String>,
     mic_active: bool,
     autostart: bool,
     /// Set while the output is the USB/IP microphone.
@@ -197,6 +202,8 @@ impl Snapshot {
             speaker: st.preferred_speaker_id.clone(),
             output: st.preferred_output_id.clone(),
             aec: st.aec_enabled,
+            auto_volume: st.auto_volume,
+            noise: Some(st.noise.to_string()),
             mic_active: st.mic_active,
             autostart,
             usb: (st.preferred_output_id.as_deref() == Some(crate::usbip_mic::OUTPUT_ID)).then(UsbStatus::read),
@@ -305,6 +312,7 @@ pub struct SettingsWindow {
     mic: DeviceSelect,
     speaker: DeviceSelect,
     output: DeviceSelect,
+    noise: DeviceSelect,
     devices_changed: Arc<AtomicBool>,
     live: Live,
     meters: Entity<Meters>,
@@ -345,6 +353,7 @@ impl SettingsWindow {
         let mic = new_select(&snap.mics, &snap.mic, window, cx);
         let speaker = new_select(&snap.speakers, &snap.speaker, window, cx);
         let output = new_select(&snap.outputs, &snap.output, window, cx);
+        let noise = new_select(&controls::noise_choices(), &snap.noise, window, cx);
 
         type Pick = fn(&Sender<EngineCommand>, String);
         type Current = fn(&Snapshot) -> &Option<String>;
@@ -353,6 +362,7 @@ impl SettingsWindow {
             (&mic, controls::select_mic as Pick, (|s: &Snapshot| &s.mic) as Current),
             (&speaker, controls::select_speaker as Pick, (|s: &Snapshot| &s.speaker) as Current),
             (&output, controls::select_output as Pick, (|s: &Snapshot| &s.output) as Current),
+            (&noise, controls::select_noise as Pick, (|s: &Snapshot| &s.noise) as Current),
         ] {
             subs.push(cx.subscribe_in(select, window, move |this, _, event: &SelectEvent<Vec<Choice>>, _, _| {
                 let SelectEvent::Confirm(Some(id)) = event else { return };
@@ -401,7 +411,7 @@ impl SettingsWindow {
         })
         .detach();
 
-        SettingsWindow { state, cmd_tx, snap, mic, speaker, output, devices_changed, live: Live::default(), meters, scroll: ScrollHandle::new(), _subscriptions: subs }
+        SettingsWindow { state, cmd_tx, snap, mic, speaker, output, noise, devices_changed, live: Live::default(), meters, scroll: ScrollHandle::new(), _subscriptions: subs }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,6 +430,9 @@ impl SettingsWindow {
         }
         if (&now.outputs, &now.output) != (&self.snap.outputs, &self.snap.output) {
             sync_select(&self.output, &now.outputs, &now.output, window, cx);
+        }
+        if now.noise != self.snap.noise {
+            sync_select(&self.noise, &controls::noise_choices(), &now.noise, window, cx);
         }
         if now.mic_active != self.snap.mic_active {
             let active = now.mic_active;
@@ -441,6 +454,42 @@ fn wave_svg(stroke: &str) -> String {
         .map(|(x, h)| format!(r#"<line x1="{x}" y1="{}" x2="{x}" y2="{}"/>"#, 12 - h / 2, 12 + h / 2))
         .concat();
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="{stroke}" stroke-linecap="round">{bars}</svg>"#)
+}
+
+/// The Voice card's two icons, drawn for the canvas (no Lucide icon matches them).
+fn voice_svg(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "voice/noise.svg" => r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round"><path d="M2 12c2-3 3-3 5 0s3 3 5 0 3-3 5 0 3 3 5 0"/><path d="M3 4l18 16"/></svg>"#,
+        "voice/auto.svg" => r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l3-3M20 9V6h-3"/></svg>"#,
+        _ => return None,
+    })
+}
+
+/// A Voice card row: icon chip, title over a grey line, then the control.
+fn voice_row(first: bool, icon: &'static str, title: &'static str, sub: &'static str, p: &Palette) -> Div {
+    h_flex()
+        .gap(px(12.))
+        .px(px(14.))
+        .py(px(11.))
+        .when(!first, |d| d.border_t_1().border_color(c(p.border)))
+        .child(
+            div()
+                .size(px(30.))
+                .flex_none()
+                .rounded(px(8.))
+                .bg(c(p.chip))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg().path(icon).size(px(16.)).text_color(c(p.sub))),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(px(13.)).child(title))
+                .child(div().mt(px(2.)).text_size(px(12.)).line_height(relative(1.4)).text_color(c(p.sub)).child(sub)),
+        )
 }
 
 /// `stroke` is in pixels at `box_px`; the SVG is cached per path.
@@ -484,8 +533,8 @@ impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         if SHOW_PARTNER.swap(false, Ordering::Relaxed) {
-            // The body's children: echo card, Live, Devices, Partner.
-            self.scroll.scroll_to_item(3);
+            // The body's children: echo card, Voice, Live, Devices, Partner.
+            self.scroll.scroll_to_item(4);
         }
         let s = &self.snap;
         let (line, tile_bg, tile_fg) = if s.aec {
@@ -652,6 +701,29 @@ impl Render for SettingsWindow {
                             ),
                     )
                 }),
+        );
+
+        // Voice: what is done to your voice after the cancellers.
+        let voice = section("Voice", p).child(
+            card(p)
+                .child(
+                    voice_row(true, "voice/noise.svg", "Noise suppression", "Removes steady hiss and hum.", p)
+                        .child(div().w(px(132.)).flex_none().child(Select::new(&self.noise).bg(c(p.field)))),
+                )
+                .child(
+                    voice_row(
+                        false,
+                        "voice/auto.svg",
+                        "Auto volume",
+                        "Lifts quiet speech and stops loud speech from clipping. In a quiet room it also lifts the hiss.",
+                        p,
+                    )
+                    .child(Switch::new("auto_volume").checked(s.auto_volume).on_click(cx.listener(|this, on: &bool, _, cx| {
+                        controls::set_auto_volume(&this.cmd_tx, &this.state, *on);
+                        this.snap.auto_volume = *on;
+                        cx.notify();
+                    }))),
+                ),
         );
 
         let devices = section("Devices", p).child(
@@ -891,6 +963,7 @@ impl Render for SettingsWindow {
                     .px(px(18.))
                     .pb(px(18.))
                     .child(echo)
+                    .child(voice)
                     .child(live_card)
                     .child(devices)
                     .child(partner)

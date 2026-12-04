@@ -63,6 +63,23 @@ pub fn set_aec(tx: &Sender<EngineCommand>, on: bool) {
     let _ = tx.send(EngineCommand::SetAecEnabled(on));
 }
 
+pub fn set_auto_volume(tx: &Sender<EngineCommand>, state: &std::sync::Mutex<crate::tray::TrayState>, on: bool) {
+    let _ = tx.send(EngineCommand::SetAutoVolume(on));
+    state.lock().unwrap().auto_volume = on;
+    crate::config::save_auto_volume(on);
+}
+
+/// `id`: an index into aec::NOISE_LEVELS, as text (the picker's value).
+pub fn select_noise(tx: &Sender<EngineCommand>, id: String) {
+    let Ok(level) = id.parse::<u8>() else { return };
+    let _ = tx.send(EngineCommand::SetNoise(level));
+    crate::config::save_noise(level);
+}
+
+pub fn noise_choices() -> Vec<Choice> {
+    crate::aec::NOISE_LEVELS.iter().enumerate().map(|(i, n)| Choice { id: i.to_string(), name: n.to_string() }).collect()
+}
+
 pub fn pair_with(tx: &Sender<EngineCommand>, id: u64) {
     let _ = tx.send(EngineCommand::PairWith(id));
 }
@@ -194,6 +211,8 @@ mod tests {
             preferred_output_id: None,
             current_output_id: None,
             aec_enabled: true,
+            auto_volume: false,
+            noise: 2,
             mic_active: false,
             partner: crate::partner::PartnerState::NotPaired { found: vec![], asked_by: None, asking: None },
         };

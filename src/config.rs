@@ -1,5 +1,6 @@
 // Persistent settings stored next to the executable as key=value lines:
-// mic, speaker, output (device ids), self_id, partner_id, partner_name.
+// mic, speaker, output (device ids), self_id, partner_id, partner_name,
+// auto_volume (1 or 0), noise (0-4: off, low, moderate, high, very high).
 // Each save rewrites only its own keys and keeps the rest.
 
 use std::collections::BTreeMap;
@@ -17,6 +18,9 @@ pub struct Config {
     pub self_host: Option<String>,
     pub partner_id: Option<u64>,
     pub partner_name: Option<String>,
+    pub auto_volume: bool,
+    /// Noise suppression level, an index into aec::NOISE_LEVELS.
+    pub noise: u8,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -80,6 +84,8 @@ pub fn load() -> Config {
         self_host: map.get("self_host").cloned(),
         partner_id: id("partner_id"),
         partner_name: map.get("partner_name").cloned(),
+        auto_volume: map.get("auto_volume").is_some_and(|v| v == "1"),
+        noise: map.get("noise").and_then(|v| v.parse().ok()).filter(|&n: &u8| (n as usize) < crate::aec::NOISE_LEVELS.len()).unwrap_or(crate::aec::DEFAULT_NOISE),
     }
 }
 
@@ -89,6 +95,14 @@ pub fn save(mic: Option<&str>, speaker: Option<&str>, output: Option<&str>) {
         ("speaker", speaker.map(str::to_string)),
         ("output", output.map(str::to_string)),
     ]);
+}
+
+pub fn save_auto_volume(on: bool) {
+    write(&[("auto_volume", Some(if on { "1" } else { "0" }.into()))]);
+}
+
+pub fn save_noise(level: u8) {
+    write(&[("noise", Some(level.to_string()))]);
 }
 
 /// This PC's name, as shown to the partner and kept with self_id.
@@ -111,7 +125,7 @@ mod tests {
 
     #[test]
     fn copied_config_gets_new_id() {
-        let mut c = Config { mic: None, speaker: None, output: None, self_id: Some(7), self_host: Some("PC-A".into()), partner_id: None, partner_name: None };
+        let mut c = Config { mic: None, speaker: None, output: None, self_id: Some(7), self_host: Some("PC-A".into()), partner_id: None, partner_name: None, auto_volume: false, noise: 2 };
         assert_eq!(c.own_id("PC-A"), Some(7));
         assert_eq!(c.own_id("PC-B"), None, "an id made on another PC was reused");
         c.self_host = None;

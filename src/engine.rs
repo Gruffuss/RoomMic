@@ -36,6 +36,10 @@ pub enum EngineCommand {
     /// Turn echo cancellation on or off. Off sends the raw mic to the output
     /// while the AEC keeps adapting, so turning it back on is immediate.
     SetAecEnabled(bool),
+    /// Turn auto volume (WebRTC's adaptive gain) on or off.
+    SetAutoVolume(bool),
+    /// Noise suppression level, an index into aec::NOISE_LEVELS (0 = off).
+    SetNoise(u8),
     /// Partner link: ask a found copy to pair, answer a request, or unpair.
     PairWith(u64),
     AcceptPair(u64),
@@ -469,7 +473,7 @@ impl AudioEngine {
             Ok(mc) => {
                 *mic_capture = Some(mc);
                 if processor.is_none() {
-                    *processor = Some(AecProcessor::new()?);
+                    *processor = Some(AecProcessor::new());
                 }
             }
             Err(e) => {
@@ -577,7 +581,7 @@ impl AudioEngine {
 
         let mut ref_pipe: Option<RefPipeline> = None;
         let mut mic_capture: Option<MicCapture> = None;
-        let mut processor: Option<AecProcessor> = Some(AecProcessor::new()?);
+        let mut processor: Option<AecProcessor> = Some(AecProcessor::new());
 
         let mut mic_frame = vec![0.0f32; FRAME_SIZE];
         let mut ref_frame = vec![0.0f32; FRAME_SIZE];
@@ -602,6 +606,10 @@ impl AudioEngine {
         // Set on Resume: the first mic frame afterwards realigns the reference.
         let mut resync_ref = false;
         let mut aec_enabled = true;
+        let mut cleanup = {
+            let st = self.state.lock().unwrap();
+            crate::aec::Cleanup::new(st.noise, st.auto_volume)
+        };
         // What TrayState last showed, so the lock is taken only on a change.
         let mut published = (true, false);
 
@@ -682,6 +690,15 @@ impl AudioEngine {
                     if let Some(link) = &self.link {
                         link.unpair();
                     }
+                }
+                Some(EngineCommand::SetNoise(level)) => {
+                    self.state.lock().unwrap().noise = level;
+                    cleanup.set_noise(level);
+                    crate::live::event(format!("Noise suppression: {}", crate::aec::NOISE_LEVELS[level as usize]), false);
+                }
+                Some(EngineCommand::SetAutoVolume(on)) => {
+                    cleanup.set_auto_volume(on);
+                    crate::live::event(if on { "Auto volume on" } else { "Auto volume off" }, false);
                 }
                 Some(EngineCommand::SetAecEnabled(on)) => {
                     aec_enabled = on;
@@ -985,6 +1002,9 @@ impl AudioEngine {
                     crate::live::event(format!("Mic held {:.0} ms so the partner's voice can be removed", mic_hold.hold_ms()), false);
                 }
 
+                if aec_enabled {
+                    cleanup.process(&mut out_frame);
+                }
                 let sent = output_frame(aec_enabled, &mic_frame, &out_frame);
                 out_prod.push(sent);
                 frames_processed += 1;

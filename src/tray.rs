@@ -37,6 +37,10 @@ pub struct TrayState {
     pub current_output_id: Option<String>,
     /// Echo cancellation switch; written by the engine.
     pub aec_enabled: bool,
+    /// Auto volume switch; saved in the config.
+    pub auto_volume: bool,
+    /// Noise suppression level, an index into aec::NOISE_LEVELS; saved.
+    pub noise: u8,
     /// True while an app is recording (the engine is not paused); written by the engine.
     pub mic_active: bool,
     /// Partner link status; written by the partner-events thread.
