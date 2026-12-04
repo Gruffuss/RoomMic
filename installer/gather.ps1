@@ -1,7 +1,14 @@
 # Collects the files the self-installing roommic.exe carries (feature "bundle")
-# into resources/bundle. Needs usbip-win2 0.9.8.1 installed on this PC: its
-# Microsoft-signed driver packages are copied unchanged from the driver store.
+# into resources/bundle from an installed usbip-win2 0.9.8.1: its Microsoft-signed
+# driver packages are copied unchanged from the driver store.
 $ErrorActionPreference = 'Stop'
+# Where usbip-win2 is missing (a CI runner), install the pinned release from its GitHub first.
+if (-not (Test-Path 'C:\Program Files\USBip\usbip.exe')) {
+    $setup = Join-Path $env:TEMP 'USBip-0.9.8.1-x64.exe'
+    Invoke-WebRequest 'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe' -OutFile $setup
+    $p = Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "usbip-win2 setup exited with $($p.ExitCode)" }
+}
 $out = Join-Path $PSScriptRoot '..\resources\bundle'
 New-Item -ItemType Directory -Force $out | Out-Null
 $store = 'C:\Windows\System32\DriverStore\FileRepository'

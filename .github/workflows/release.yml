@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  setup-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Gather driver, tools and runtime
+        shell: pwsh
+        run: |
+          ./installer/gather.ps1
+          Get-ChildItem resources/bundle -File | Get-FileHash | Format-Table Hash, @{n='File';e={Split-Path $_.Path -Leaf}} -AutoSize
+      - run: cargo build --release --locked --features bundle --target-dir target/bundle
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/bundle/release/roommic.exe dist/RoomMic-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RoomMic-setup
+          path: dist/RoomMic-setup.exe
+      - if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create ${{ github.ref_name }} dist/RoomMic-setup.exe --title "RoomMic ${{ github.ref_name }}" --generate-notes
