@@ -20,11 +20,13 @@ jobs:
         run: |
           ./installer/gather.ps1
           Get-ChildItem resources/bundle -File | Get-FileHash | Format-Table Hash, @{n='File';e={Split-Path $_.Path -Leaf}} -AutoSize
-      - run: cargo build --release --locked --features bundle --target-dir target/bundle
+      # Tests first; then the setup in the normal target folder, which rust-cache saves.
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --features bundle
       - shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/bundle/release/roommic.exe dist/RoomMic-setup.exe
+          Copy-Item target/release/roommic.exe dist/RoomMic-setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: RoomMic-setup
