@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Branch pushes are backups; CI runs on the main line and on pull requests.
   push:
+    branches: [main, master]
   pull_request:
 
 jobs:
