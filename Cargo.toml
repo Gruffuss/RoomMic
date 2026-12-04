@@ -1,0 +1,49 @@
+[package]
+name = "roommic"
+version = "0.4.0"
+edition = "2024"
+
+[dependencies]
+crossbeam-channel = "0.5"
+ringbuf = "0.4"
+anyhow = "1"
+sonora = "0.1"
+windows-core = "0.58"
+gpui-kit = "=0.12.0"
+# The channel GPUI itself uses; carries tray clicks to the GPUI side.
+async-channel = "2.5"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_Media_Audio",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
+    "Win32_System_Console",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_RemoteDesktop",
+    "Win32_Devices_DeviceAndDriverInstallation",
+]
+
+[features]
+# Builds the self-installing exe (files from installer/gather.ps1).
+bundle = []
+
+[build-dependencies]
+embed-resource = "3"
+
+[patch.crates-io]
+# Local fork of sonora-aec3 with the zero_filter off-by-one bug fixed.
+# See vendor/sonora-aec3/src/adaptive_fir_filter.rs (update_size fn).
+sonora-aec3 = { path = "vendor/sonora-aec3" }
