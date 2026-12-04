@@ -18,13 +18,15 @@ Speaker Output ───► echo reference      or VB-Cable
 3. Sends clean audio to the USB/IP microphone or to VB-Cable.
 4. The recording app reads from the selected virtual microphone.
 
-## Requirements
+## Install
 
-- Windows 10/11
-- Rust toolchain (`cargo`)
-- [usbip-win2](https://github.com/vadimgrn/usbip-win2) or [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)
+Windows 10/11. Download `RoomMic-setup.exe` from [Releases](https://github.com/Gruffuss/RoomMic/releases/latest) and run it. It installs everything it needs (the USB/IP microphone driver, the Visual C++ runtime and a firewall rule) after one Administrator prompt. Then pick **Microphone (RoomMic)** as the input in Discord, Zoom or any other app.
 
-## Setup
+Updates: the settings window shows an update button when a new release is out.
+
+## Build from source
+
+Needs the Rust toolchain (`cargo`). A source build without the installer needs [usbip-win2](https://github.com/vadimgrn/usbip-win2) or [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) installed separately.
 
 ### Build the installer
 
