@@ -28,6 +28,20 @@ impl AecProcessor {
         self.aligner.delays_ms()
     }
 
+    /// The mic is now held `delta` samples longer: see `Aligner::shift`.
+    pub fn shift(&mut self, delta: i32) {
+        self.aligner.shift(delta);
+    }
+
+    /// The partner reference's lead, known from the hold controller.
+    pub fn set_partner_lead(&mut self, lead: i32) {
+        self.aligner.set_lead(1, lead);
+    }
+
+    pub fn align_diag_ms(&self) -> [(Option<f32>, Option<f32>); NUM_REF_CHANNELS] {
+        self.aligner.diag_ms()
+    }
+
     pub fn new() -> Result<Self> {
         let stream_config = StreamConfig::new(SAMPLE_RATE as u32, NUM_CHANNELS as u16);
         let render_config = StreamConfig::new(SAMPLE_RATE as u32, NUM_REF_CHANNELS as u16);
@@ -80,6 +94,67 @@ impl AecProcessor {
 
 #[cfg(test)]
 mod tests {
+    /// Diagnostic replay of a ROOMMIC_RECORD folder through the engine's path
+    /// (measured hold, aligner, canceller); not a regression test.
+    /// ROOMMIC_REPLAY=<dir> [FIXED_HOLD_MS=<ms>] cargo test --release replay_recording -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay_recording() {
+        let dir = std::path::PathBuf::from(std::env::var("ROOMMIC_REPLAY").unwrap());
+        let load = |n: &str| -> Vec<f32> {
+            std::fs::read(dir.join(format!("{n}.f32"))).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        let fixed = std::env::var("FIXED_HOLD_MS").ok().map(|v| v.parse::<usize>().unwrap() * 48);
+        let (raw, spk, par) = (load("mic"), load("speaker"), load("partner"));
+        let n = raw.len().min(spk.len()).min(par.len()) / FRAME_SIZE;
+        let mut p = AecProcessor::new().unwrap();
+        let mut hold = align::MicHold::new();
+        let mut fixed_buf: std::collections::VecDeque<f32> = std::iter::repeat_n(0.0, fixed.unwrap_or(0)).collect();
+        let (mut mic, mut out) = (vec![0.0f32; FRAME_SIZE], vec![0.0f32; FRAME_SIZE]);
+        let db = |e: f64| 10.0 * (e / 48000.0 + 1e-20).log10();
+        let (mut e_raw, mut e_in, mut e_out, mut e_par) = (0.0f64, 0.0, 0.0, 0.0);
+        let (mut her, mut his) = (Vec::new(), Vec::new());
+        for f in 0..n {
+            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
+            mic.copy_from_slice(&raw[r.clone()]);
+            if fixed.is_some() {
+                fixed_buf.extend(mic.iter());
+                for d in mic.iter_mut() { *d = fixed_buf.pop_front().unwrap(); }
+            } else {
+                let delta = hold.process(&mut mic, &par[r.clone()]);
+                if delta != 0 {
+                    p.shift(delta);
+                    println!("{:6.1}s hold -> {:.1} ms", f as f32 / 100.0, hold.hold_ms());
+                }
+                if let Some(lead) = hold.partner_lead() {
+                    p.set_partner_lead(lead);
+                }
+            }
+            p.process_frame(&mic, &spk[r.clone()], &par[r.clone()], &mut out);
+            let en = |x: &[f32]| x.iter().map(|&v| (v * v) as f64).sum::<f64>();
+            e_raw += en(&raw[r.clone()]); e_in += en(&mic); e_out += en(&out); e_par += en(&par[r]);
+            if f % 100 == 99 {
+                let (m, pp, removed) = (db(e_raw), db(e_par), db(e_in) - db(e_out));
+                if pp - m > 3.0 { her.push(removed); } else if m - pp > 3.0 { his.push(removed); }
+                if std::env::var_os("PRINT_WINDOWS").is_some() { println!("W {:3} raw {:6.1} par {:6.1} removed {:5.1}", f / 100, m, pp, removed); }
+                (e_raw, e_in, e_out, e_par) = (0.0, 0.0, 0.0, 0.0);
+            }
+        }
+        if std::env::var_os("SHOW_READINGS").is_some() {
+            let mut e = align::PhatEstimator::new();
+            for f in 0..n {
+                let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
+                if let Some((t, late)) = e.push(&raw[r.clone()], &par[r]) {
+                    println!("{:5.1}s {:?} late {:6.1} ms", f as f32 / 100.0, t, late as f32 / 48.0);
+                }
+            }
+        }
+                let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); if v.is_empty() { f64::NAN } else { v[v.len() / 2] } };
+        println!("her windows {}: removed median {:.1} dB", her.len(), med(&mut her));
+        println!("his windows {}: removed median {:.1} dB (his voice must stay: low is good)", his.len(), med(&mut his));
+        println!("final hold {:.1} ms, align (est,lead) ms: {:?}", hold.hold_ms(), p.align_diag_ms());
+    }
+
     use super::*;
 
     const MS: usize = 48;

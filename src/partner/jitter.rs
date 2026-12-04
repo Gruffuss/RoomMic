@@ -58,6 +58,11 @@ impl PartnerBuffer {
         self.push_packet_at(seq, samples, Instant::now());
     }
 
+    /// Smoothed fill in ms (diagnostics).
+    pub fn fill_ms(&self) -> f64 {
+        self.smoothed_fill / 48.0
+    }
+
     pub fn pop_frame(&mut self, out: &mut [f32; SAMPLES]) {
         self.pop_frame_at(out, Instant::now());
     }

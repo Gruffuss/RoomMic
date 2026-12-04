@@ -98,7 +98,11 @@ fn run(verbose: bool) -> Result<()> {
         if verbose {
             // Allocate a dedicated console window for diagnostics.
             // Closing this window (or pressing Ctrl+C in it) exits the app.
-            let _ = windows::Win32::System::Console::AllocConsole();
+            // ponytail: output already redirected (to a file) keeps going there.
+            let out = windows::Win32::System::Console::GetStdHandle(windows::Win32::System::Console::STD_OUTPUT_HANDLE);
+            if !out.is_ok_and(|h| !h.is_invalid() && !h.0.is_null()) {
+                let _ = windows::Win32::System::Console::AllocConsole();
+            }
         } else {
             // Free any console inherited from a parent shell.
             let _ = windows::Win32::System::Console::FreeConsole();

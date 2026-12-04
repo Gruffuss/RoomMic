@@ -296,6 +296,10 @@ impl Link {
         self.inner.shared.lock().unwrap().buffer.pop_frame(out);
     }
 
+    pub fn fill_ms(&self) -> f64 {
+        self.inner.shared.lock().unwrap().buffer.fill_ms()
+    }
+
     pub fn request_pair(&self, peer: u64) {
         let mut sh = self.inner.shared.lock().unwrap();
         let Some((addr, name)) = sh.peers.get(&peer).map(|p| (p.addr, p.name.clone())) else { return };

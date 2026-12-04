@@ -217,7 +217,7 @@ When two people sit in one room, each one's mic picks up the other's voice throu
 2. In the settings window, the **Partner** card lists the other PC by its computer name. Click **Pair** on one PC and **Accept** on the other.
 3. The card shows **linked** while the other copy is running and **offline** when it stops. **Unpair** ends the pairing on both.
 
-The pairing is saved and comes back on the next start. The mic is held back 30 ms so the partner's audio arrives before its echo. Audio travels unencrypted on UDP port 3242 inside the local network.
+The pairing is saved and comes back on the next start. RoomMic measures how late the partner's audio arrives (a wireless headset can add tens of ms) and holds your mic back by that plus 40 ms, so the partner's audio arrives before their voice does through the air. The window's events show the hold whenever it changes; your voice reaches the call that much later. Audio travels unencrypted on UDP port 3242 inside the local network.
 
 ## Config File
 

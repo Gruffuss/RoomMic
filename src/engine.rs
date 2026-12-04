@@ -17,11 +17,6 @@ use crossbeam_channel::{Receiver, select_biased, unbounded};
 
 use crate::aec::{AecProcessor, FRAME_SIZE, SAMPLE_RATE};
 
-/// The mic is held back 30 ms before echo cancellation, so the partner's mic
-/// (about 25 ms of buffer, measured, plus the network) arrives before the ~4 ms acoustic
-/// copy of the partner's voice at 1.5 m. A canceller can only remove an echo whose
-/// reference came first.
-pub const MIC_HOLD_SAMPLES: usize = 1440;
 use crate::audio::device;
 use crate::sync::{AudioProducer, AudioRingBuf};
 use crate::tray::TrayState;
@@ -589,8 +584,17 @@ impl AudioEngine {
         let mut out_frame = vec![0.0f32; FRAME_SIZE];
         // The partner's mic; zeros without a partner link.
         let mut partner_frame = [0.0f32; FRAME_SIZE];
-        let mut mic_hold: std::collections::VecDeque<f32> =
-            std::iter::repeat_n(0.0, MIC_HOLD_SAMPLES).collect();
+        let mut partner_max = 0.0f32;
+        // ponytail: diagnostic recorder, ROOMMIC_RECORD=<dir> writes 60 s of raw f32 mic/speaker/partner.
+        let mut rec: Option<(Vec<std::fs::File>, usize)> = std::env::var_os("ROOMMIC_RECORD").map(|d| {
+            let d = std::path::PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&d);
+            (["mic", "speaker", "partner"].iter().map(|n| std::fs::File::create(d.join(format!("{n}.f32"))).unwrap()).collect(), 18000)
+        });
+        // The mic is held back until the partner's mic, which arrives later than
+        // the partner's voice through the air, leads it: a canceller can only
+        // remove an echo whose reference came first. The hold is measured.
+        let mut mic_hold = crate::aec::align::MicHold::new();
         let mut frames_processed: u64 = 0;
         let mut last_report = Instant::now();
         let mut paused = true;
@@ -889,7 +893,7 @@ impl AudioEngine {
                     frames_processed = 0;
                     resync_ref = true;
                     // Stale mic audio from before the pause must not play out.
-                    mic_hold.iter_mut().for_each(|s| *s = 0.0);
+                    mic_hold.clear();
                     crate::live::event("Output opened by Windows: echo cancellation running", false);
                     if self.verbose && mic_capture.is_some() && ref_pipe.is_some() {
                         eprintln!("[engine] Resumed with persistent threads/resources.");
@@ -959,14 +963,32 @@ impl AudioEngine {
                     link.send_mic(&mic_frame);
                     link.partner_frame(&mut partner_frame);
                 }
-                mic_hold.extend(mic_frame.iter());
-                for (d, s) in mic_frame.iter_mut().zip(mic_hold.drain(..FRAME_SIZE)) {
-                    *d = s;
+                partner_max = partner_frame.iter().fold(partner_max, |m, s| m.max(s.abs()));
+                let raw_mic: [f32; FRAME_SIZE] = mic_frame[..].try_into().unwrap();
+                let delta = mic_hold.process(&mut mic_frame, &partner_frame);
+                if delta != 0 {
+                    if let Some(p) = processor.as_mut() {
+                        p.shift(delta);
+                    }
+                    crate::live::event(format!("Mic held {:.0} ms so the partner's voice can be removed", mic_hold.hold_ms()), false);
+                }
+                if let (Some(lead), Some(p)) = (mic_hold.partner_lead(), processor.as_mut()) {
+                    p.set_partner_lead(lead);
                 }
 
                 let ref_available = ref_pipe.ref_cons.available().min(FRAME_SIZE);
                 ref_pipe.ref_cons.pop(&mut ref_frame[..ref_available]);
                 ref_frame[ref_available..].fill(0.0);
+                if let Some((files, left)) = rec.as_mut().filter(|r| r.1 > 0) {
+                    use std::io::Write;
+                    for (f, x) in files.iter_mut().zip([&raw_mic[..], &ref_frame[..], &partner_frame[..]]) {
+                        let _ = f.write_all(bytemuck_f32(x));
+                    }
+                    *left -= 1;
+                    if *left == 0 {
+                        crate::live::event("Recording done", false);
+                    }
+                }
 
                 if ref_available == 0 && partner_frame.iter().all(|&s| s == 0.0) {
                     // No far-end audio: pass through directly.
@@ -988,11 +1010,16 @@ impl AudioEngine {
                 if self.verbose && last_report.elapsed().as_secs() >= 2 {
                     let mic_peak = mic_frame.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
                     let out_peak = sent.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                    let partner_peak = std::mem::take(&mut partner_max);
                     println!(
-                        "[diag] frames={}, mic_peak={:.4}, out_peak={:.4}, mic_buf={}, ref_buf={}, out_buf={}, ref_delay_ms={:?}",
+                        "[diag] frames={}, mic_peak={:.4}, out_peak={:.4}, partner_peak={:.4}, jitter_ms={:.1}, hold_ms={:.1}, align(est,lead)_ms={:?}, mic_buf={}, ref_buf={}, out_buf={}, ref_delay_ms={:?}",
                         frames_processed,
                         mic_peak,
                         out_peak,
+                        partner_peak,
+                        self.link.as_ref().map_or(0.0, |l| l.fill_ms()),
+                        mic_hold.hold_ms(),
+                        processor.as_ref().map(|p| p.align_diag_ms()),
                         mc.cons.available(),
                         ref_pipe.ref_cons.available(),
                         out_prod.available(),
@@ -1031,4 +1058,9 @@ mod tests {
         let processed = [0.1f32; 4];
         assert_eq!(output_frame(true, &mic, &processed), &processed);
     }
+}
+
+fn bytemuck_f32(x: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding; any byte view of it is valid.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
 }
