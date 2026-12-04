@@ -1,162 +1,9 @@
-// Per-reference alignment. sonora estimates one delay for all reference
-// channels (it was built for stereo playback from one set of speakers), but
-// the speaker loopback and the partner's mic reach the mic with different
-// delays. Each reference's delay against the mic is measured here, and each
-// reference is delayed so both lead their echo by the same amount.
+// The partner's delay, measured (GCC-PHAT), and the mic hold set from it.
+// Each reference has its own canceller (see AecProcessor), so references
+// need no common delay.
 
-use super::{FRAME_SIZE, NUM_REF_CHANNELS};
 
 use std::collections::VecDeque;
-
-/// Decimation 48 kHz -> 4 kHz: 0.25 ms lag resolution, enough for speech.
-const DECIM: usize = 12;
-/// Correlation window: 1 s at 4 kHz.
-const WINDOW: usize = 4000;
-/// Lags searched, in 4 kHz samples: the reference 300 ms late to 300 ms early
-/// (measured 2026-12-04: a wireless headset's mic reached the other PC 57-87 ms
-/// after its wearer's voice reached that PC's mic through the air).
-const MIN_LAG: i32 = -1200;
-const MAX_LAG: i32 = 1200;
-/// Peak must beat the best lag more than 1 ms away by this factor.
-const PEAK_RATIO: f64 = 1.5;
-/// Lags correlated per 10 ms push: a window's 2401 lags spread over 89 of
-/// the 100 pushes before the next window, instead of one burst.
-const LAGS_PER_PUSH: i32 = 27;
-/// Below this mean power the (decimated, differenced) reference is silent.
-const SILENT_POWER: f64 = 1e-8;
-
-/// Measures how far one reference leads its echo in the mic: normalized
-/// time-domain cross-correlation over 1 s windows of 4 kHz, first-difference
-/// whitened signals.
-pub struct DelayEstimator {
-    mic: VecDeque<f32>,
-    reference: VecDeque<f32>,
-    /// Last decimated sample of each, for the first difference.
-    prev: (f32, f32),
-    since_window: usize,
-    last: Option<i32>,
-    /// Count of windows that gave a confident estimate.
-    windows: u64,
-    /// Multiply-adds done by the last push (cost check).
-    work: usize,
-    /// The window being correlated, a few lags per push.
-    snap_mic: Vec<f32>,
-    snap_ref: Vec<f32>,
-    corr: Vec<f64>,
-    next_lag: Option<i32>,
-}
-
-fn decimate(frame: &[f32], prev: &mut f32, out: &mut VecDeque<f32>) {
-    for chunk in frame.chunks_exact(DECIM) {
-        let v = chunk.iter().sum::<f32>() / DECIM as f32;
-        out.push_back(v - *prev);
-        *prev = v;
-    }
-}
-
-impl DelayEstimator {
-    pub fn new() -> Self {
-        Self {
-            mic: VecDeque::new(),
-            reference: VecDeque::new(),
-            prev: (0.0, 0.0),
-            since_window: 0,
-            last: None,
-            windows: 0,
-            work: 0,
-            snap_mic: Vec::with_capacity(WINDOW),
-            snap_ref: Vec::with_capacity(WINDOW + (MAX_LAG - MIN_LAG) as usize),
-            corr: Vec::with_capacity((MAX_LAG - MIN_LAG + 1) as usize),
-            next_lag: None,
-        }
-    }
-
-    /// One 10 ms frame of the (held) mic and of the raw reference.
-    pub fn push(&mut self, mic: &[f32], reference: &[f32]) {
-        decimate(mic, &mut self.prev.0, &mut self.mic);
-        decimate(reference, &mut self.prev.1, &mut self.reference);
-        // The mic window ends -MIN_LAG samples before the newest reference
-        // sample, so a late reference can still be found.
-        let keep = WINDOW + (MAX_LAG - MIN_LAG) as usize;
-        while self.reference.len() > keep {
-            self.reference.pop_front();
-            self.mic.pop_front();
-        }
-        self.work = 0;
-        self.since_window += FRAME_SIZE / DECIM;
-        if self.since_window >= WINDOW && self.reference.len() == keep {
-            self.since_window = 0;
-            self.start_window();
-        }
-        self.correlate_some();
-    }
-
-    /// Snapshots the window to correlate, unless the reference is silent.
-    fn start_window(&mut self) {
-        let len = self.reference.len();
-        let power = self.reference.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / len as f64;
-        if power < SILENT_POWER {
-            self.next_lag = None;
-            return;
-        }
-        // Mic window: [start, start + WINDOW), ending -MIN_LAG before the end.
-        let start = len - WINDOW - (-MIN_LAG) as usize;
-        self.snap_mic.clear();
-        self.snap_mic.extend(self.mic.range(start..start + WINDOW));
-
-        self.snap_ref.clear();
-        self.snap_ref.extend(self.reference.iter());
-        self.corr.clear();
-        self.next_lag = Some(MIN_LAG);
-    }
-
-    /// Correlates the next few lags; after the last one, takes the estimate.
-    fn correlate_some(&mut self) {
-        let Some(first) = self.next_lag else { return };
-        // The snapshot's mic window starts MAX_LAG into its reference.
-        let start = MAX_LAG as usize;
-        let last = (first + LAGS_PER_PUSH - 1).min(MAX_LAG);
-        for lag in first..=last {
-            let c: f64 = self
-                .snap_mic
-                .iter()
-                .enumerate()
-                .map(|(i, &m)| m as f64 * self.snap_ref[((start + i) as i32 - lag) as usize] as f64)
-                .sum();
-            self.corr.push(c.abs());
-        }
-        self.work = WINDOW * (last - first + 1) as usize;
-        if last < MAX_LAG {
-            self.next_lag = Some(last + 1);
-            return;
-        }
-        self.next_lag = None;
-        if let Some(lag) = self.peak() {
-            self.last = Some(lag * DECIM as i32);
-            self.windows += 1;
-        }
-    }
-
-    /// Best lag in 4 kHz samples, or None when no lag stands out.
-    fn peak(&self) -> Option<i32> {
-        let corr = &self.corr;
-        let (best, &peak) = corr.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
-        let runner_up = corr
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i.abs_diff(best) > 4)
-            .map(|(_, &c)| c)
-            .fold(0.0, f64::max);
-        (peak > PEAK_RATIO * runner_up).then_some(best as i32 + MIN_LAG)
-    }
-
-    /// Samples at 48 kHz by which the reference leads its echo in the mic;
-    /// negative when the reference arrives late. None until measured.
-    pub fn estimate(&self) -> Option<i32> {
-        self.last
-    }
-
-}
 
 /// Who dominated a block: the partner (their mic louder) or us (ours louder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,11 +157,12 @@ impl MicHold {
         Self { buf: VecDeque::new(), ctl: HoldController::new() }
     }
 
-    /// Measures with the raw `frame`, then replaces it with the held mic.
+    /// Measures with the raw mic, then replaces `frame` (the same mic, maybe
+    /// already cleaned of the speaker) with its held copy.
     /// Returns how many samples the hold just grew (negative: shrank).
-    pub fn process(&mut self, frame: &mut [f32], partner: &[f32]) -> i32 {
+    pub fn process(&mut self, raw_mic: &[f32], frame: &mut [f32], partner: &[f32]) -> i32 {
         let before = self.buf.len();
-        if let Some(hold) = self.ctl.push(frame, partner) {
+        if let Some(hold) = self.ctl.push(raw_mic, partner) {
             // Growing inserts silence once; shrinking skips audio once.
             while self.buf.len() < hold {
                 self.buf.push_front(0.0);
@@ -337,10 +185,6 @@ impl MicHold {
     pub fn hold_ms(&self) -> f32 {
         self.ctl.hold() as f32 / 48.0
     }
-
-    pub fn partner_lead(&self) -> Option<i32> {
-        self.ctl.partner_lead()
-    }
 }
 
 /// Lateness readings kept.
@@ -350,6 +194,9 @@ const HOLD_MIN_READINGS: usize = 3;
 /// The reference leads the partner's latest voice by this much: her wireless
 /// headset's delay wandered +-15 ms; replays removed most at 40 ms, no more at 60.
 const HOLD_MARGIN: i32 = 40 * 48;
+/// Earliest believable lateness of the partner's copy: half the receive
+/// buffer's target fill.
+const MIN_LATE: i32 = crate::partner::jitter::TARGET_SAMPLES as i32 / 2;
 /// The hold moves only when the target is further than this from it.
 const HOLD_STEP: i32 = 8 * 48;
 
@@ -363,6 +210,18 @@ impl HoldController {
     pub fn push(&mut self, raw_mic: &[f32], partner: &[f32]) -> Option<usize> {
         // Blocks where we talk measure our own voice's copy: not used.
         let (Talker::Partner, late) = self.est.push(raw_mic, partner)? else { return None };
+        self.reading(late)
+    }
+
+    fn reading(&mut self, late: i32) -> Option<usize> {
+        // Her copy waits in our receive buffer (20 ms), so it cannot arrive
+        // sooner than about that after her voice through the air. Readings
+        // under half of it are wrong: four of 0 ms during loud double talk
+        // (rec4, 148 s; the lag tool read ~50 ms there) pulled the hold
+        // 90 -> 40 ms and removal fell to 2-8 dB.
+        if late < MIN_LATE {
+            return None;
+        }
         self.theirs.push_back(late);
         if self.theirs.len() > HOLD_KEEP {
             self.theirs.pop_front();
@@ -370,7 +229,11 @@ impl HoldController {
         if self.theirs.len() < HOLD_MIN_READINGS {
             return None;
         }
-        let target = (self.theirs.iter().max().unwrap() + HOLD_MARGIN).max(0) as usize;
+        // The second-latest reading: a lone stray one (277 ms among 29-55
+        // in rec3) must be seen twice before it can add delay to our voice.
+        let mut sorted: Vec<i32> = self.theirs.iter().copied().collect();
+        sorted.sort_unstable();
+        let target = (sorted[sorted.len() - 2] + HOLD_MARGIN).max(0) as usize;
         if (target as i32 - self.hold as i32).abs() <= HOLD_STEP {
             return None;
         }
@@ -381,216 +244,15 @@ impl HoldController {
     pub fn hold(&self) -> usize {
         self.hold
     }
-
-    /// How far the partner's reference now leads the partner's voice in the
-    /// held mic, from the latest reading.
-    pub fn partner_lead(&self) -> Option<i32> {
-        self.theirs.back().map(|late| self.hold as i32 - late)
-    }
-}
-
-/// A new lead is taken only after this many windows agree.
-const AGREE_WINDOWS: usize = 3;
-/// ... within 1 ms of each other,
-const AGREE_SAMPLES: i32 = 48;
-/// ... and only when it moved more than 2 ms from the lead in use.
-const MOVE_SAMPLES: i32 = 96;
-
-pub struct Aligner {
-    estimators: [DelayEstimator; NUM_REF_CHANNELS],
-    seen_windows: [u64; NUM_REF_CHANNELS],
-    recent: [VecDeque<i32>; NUM_REF_CHANNELS],
-    lead: [Option<i32>; NUM_REF_CHANNELS],
-    lines: [VecDeque<f32>; NUM_REF_CHANNELS],
-    delay: [usize; NUM_REF_CHANNELS],
-    /// Leads given from outside (the partner's, by the hold controller), not measured here.
-    external: [bool; NUM_REF_CHANNELS],
-}
-
-impl Aligner {
-    pub fn new() -> Self {
-        Self {
-            estimators: [DelayEstimator::new(), DelayEstimator::new()],
-            seen_windows: [0; NUM_REF_CHANNELS],
-            recent: [VecDeque::new(), VecDeque::new()],
-            lead: [None; NUM_REF_CHANNELS],
-            lines: [VecDeque::new(), VecDeque::new()],
-            delay: [0; NUM_REF_CHANNELS],
-            external: [false; NUM_REF_CHANNELS],
-        }
-    }
-
-    /// Measures each raw reference against `mic` and writes each reference,
-    /// delayed so both lead their echo equally, to `out`.
-    pub fn process(&mut self, mic: &[f32], refs: [&[f32]; NUM_REF_CHANNELS], out: [&mut [f32]; NUM_REF_CHANNELS]) {
-        let mut changed = false;
-        for ch in 0..NUM_REF_CHANNELS {
-            if self.external[ch] {
-                continue;
-            }
-            let est = &mut self.estimators[ch];
-            est.push(mic, refs[ch]);
-            if est.windows == self.seen_windows[ch] {
-                continue;
-            }
-            self.seen_windows[ch] = est.windows;
-            let recent = &mut self.recent[ch];
-            recent.push_back(est.estimate().expect("a counted window has a lag"));
-            if recent.len() > AGREE_WINDOWS {
-                recent.pop_front();
-            }
-            let (lo, hi) = (recent.iter().min().unwrap(), recent.iter().max().unwrap());
-            if recent.len() < AGREE_WINDOWS || hi - lo > AGREE_SAMPLES {
-                continue;
-            }
-            let lead = recent.iter().sum::<i32>() / AGREE_WINDOWS as i32;
-            if self.lead[ch].is_none_or(|l| (l - lead).abs() > MOVE_SAMPLES) {
-                self.lead[ch] = Some(lead);
-                changed = true;
-            }
-        }
-        if changed {
-            self.update_delays();
-        }
-        for (ch, out) in out.into_iter().enumerate() {
-            let line = &mut self.lines[ch];
-            line.extend(refs[ch].iter());
-            let want = self.delay[ch] + FRAME_SIZE;
-            while line.len() < want {
-                line.push_front(0.0);
-            }
-            if line.len() > want {
-                line.drain(..line.len() - want);
-            }
-            for (o, s) in out.iter_mut().zip(line.drain(..FRAME_SIZE)) {
-                *o = s;
-            }
-        }
-    }
-
-    /// Latest single-window estimate and the lead in use, per reference, in ms.
-    pub fn diag_ms(&self) -> [(Option<f32>, Option<f32>); NUM_REF_CHANNELS] {
-        std::array::from_fn(|ch| (self.estimators[ch].estimate().map(|l| l as f32 / 48.0), self.lead[ch].map(|l| l as f32 / 48.0)))
-    }
-
-    /// The mic was held back `delta` samples more (negative: less): every
-    /// reference now leads by that much more, so the leads move with it and
-    /// the speaker stays cancelled without re-measuring.
-    pub fn shift(&mut self, delta: i32) {
-        for ch in (0..NUM_REF_CHANNELS).filter(|&ch| !self.external[ch]) {
-            self.recent[ch].iter_mut().for_each(|l| *l += delta);
-            if let Some(l) = &mut self.lead[ch] {
-                *l += delta;
-            }
-        }
-        self.update_delays();
-    }
-
-    /// Sets a reference's lead from outside; it is no longer measured here.
-    pub fn set_lead(&mut self, ch: usize, lead: i32) {
-        self.external[ch] = true;
-        if self.lead[ch].is_none_or(|l| l.abs_diff(lead) > 48) {
-            self.lead[ch] = Some(lead);
-            self.update_delays();
-        }
-    }
-
-    fn update_delays(&mut self) {
-        // A late reference cannot be made earlier: it gets no delay and
-        // does not hold the others back.
-        let min = self.lead.iter().flatten().filter(|&&l| l >= 0).min().copied().unwrap_or(0);
-        for ch in 0..NUM_REF_CHANNELS {
-            self.delay[ch] = self.lead[ch].map_or(0, |l| (l - min).max(0) as usize);
-        }
-    }
-
-    pub fn delays_ms(&self) -> [f32; NUM_REF_CHANNELS] {
-        self.delay.map(|d| d as f32 / 48.0)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{delayed, noise};
     use super::*;
+    use super::super::FRAME_SIZE;
 
     const MS: usize = 48;
-
-    fn estimate_after(mic: &[f32], reference: &[f32]) -> Option<i32> {
-        let mut e = DelayEstimator::new();
-        for f in 0..mic.len() / FRAME_SIZE {
-            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            e.push(&mic[r.clone()], &reference[r]);
-        }
-        e.estimate()
-    }
-
-    fn assert_near(got: Option<i32>, want_ms: f32) {
-        let got = got.expect("no estimate");
-        let want = (want_ms * MS as f32) as i32;
-        assert!((got - want).abs() <= 24, "got {} ms, want {want_ms} ms", got as f32 / MS as f32);
-    }
-
-    #[test]
-    fn estimates_known_lag() {
-        let n = 3 * 48_000;
-        let x: Vec<f32> = noise(11, n).iter().map(|v| v * 0.3).collect();
-        let hiss = noise(12, n);
-        let mic: Vec<f32> = delayed(&x, 17 * MS).iter().zip(&hiss).map(|(e, h)| 0.3 * e + 0.009 * h).collect();
-        assert_near(estimate_after(&mic, &x), 17.0);
-    }
-
-    #[test]
-    fn estimates_each_ref_with_both_active() {
-        let n = 3 * 48_000;
-        let a: Vec<f32> = noise(13, n).iter().map(|v| v * 0.3).collect();
-        let b: Vec<f32> = noise(14, n).iter().map(|v| v * 0.3).collect();
-        let (da, db) = (delayed(&a, 45 * MS), delayed(&b, 6 * MS));
-        let mic: Vec<f32> = da.iter().zip(&db).map(|(x, y)| 0.3 * x + 0.3 * y).collect();
-        assert_near(estimate_after(&mic, &a), 45.0);
-        assert_near(estimate_after(&mic, &b), 6.0);
-    }
-
-    #[test]
-    fn silent_ref_gives_none() {
-        let n = 3 * 48_000;
-        let mic = noise(15, n);
-        assert_eq!(estimate_after(&mic, &vec![0.0; n]), None);
-    }
-
-    #[test]
-    fn work_per_push_is_bounded() {
-        let n = 3 * 48_000;
-        let x: Vec<f32> = noise(17, n).iter().map(|v| v * 0.3).collect();
-        let mic = delayed(&x, 17 * MS);
-        let mut e = DelayEstimator::new();
-        let mut worst = 0;
-        for f in 0..n / FRAME_SIZE {
-            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            e.push(&mic[r.clone()], &x[r]);
-            worst = worst.max(e.work);
-        }
-        assert!(worst <= 30 * WINDOW, "worst push did {worst} multiply-adds");
-        assert_near(e.estimate(), 17.0);
-    }
-
-    #[test]
-    fn late_ref_does_not_delay_others() {
-        let n = 6 * 48_000;
-        let a: Vec<f32> = noise(18, n).iter().map(|v| v * 0.3).collect();
-        let b: Vec<f32> = noise(19, n).iter().map(|v| v * 0.3).collect();
-        // a leads its echo by 45 ms; b's reference arrives 8 ms after its echo.
-        let mic: Vec<f32> = delayed(&a, 45 * MS).iter().zip(&b).map(|(x, y)| 0.3 * x + 0.3 * y).collect();
-        let b_late = delayed(&b, 8 * MS);
-        let mut al = Aligner::new();
-        let (mut oa, mut ob) = ([0.0; FRAME_SIZE], [0.0; FRAME_SIZE]);
-        for f in 0..n / FRAME_SIZE {
-            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            al.process(&mic[r.clone()], [&a[r.clone()], &b_late[r]], [&mut oa, &mut ob]);
-        }
-        let d = al.delays_ms();
-        assert!(d[0] < 1.0 && d[1] < 1.0, "delays {d:?}: a late reference delayed the other");
-    }
 
     /// Her voice reaches our mic 4 ms after she speaks and her mic reference
     /// 80 ms after; our voice reaches her mic 4 ms after we speak, then the
@@ -617,25 +279,33 @@ mod tests {
         assert!(h.abs_diff(116 * MS) <= MS, "hold {} ms, want 76 + 40", h as f32 / MS as f32);
     }
 
+    /// rec3, 105.7 s: one stray reading of 277 ms among 29-55 ms set the
+    /// hold to 317 ms, ~200 ms more delay on our voice in the call.
     #[test]
-    fn no_hold_while_only_we_talk() {
-        assert_eq!(holds(0, 10), Vec::<usize>::new());
+    fn one_stray_reading_does_not_move_the_hold() {
+        let mut c = HoldController::new();
+        for late in [40, 30, 55, 277] {
+            c.reading(late * MS as i32);
+        }
+        let h = c.hold() as f32 / MS as f32;
+        assert!(h < 110.0, "hold {h} ms after one stray 277 ms reading");
+    }
+
+    /// rec4, 148 s: four readings of 0 ms among a steady 47-61 ms pulled
+    /// the hold from 90 to 40 ms; removal fell to 2-8 dB for ~5 s.
+    #[test]
+    fn a_burst_of_early_readings_does_not_shrink_the_hold() {
+        let mut c = HoldController::new();
+        for late in [50, 51, 47, 50, 47, 0, 0, 0, 0] {
+            c.reading(late * MS as i32);
+        }
+        let h = c.hold() as f32 / MS as f32;
+        assert!(h > 85.0, "hold {h} ms after a burst of 0 ms readings");
     }
 
     #[test]
-    fn shift_moves_leads_with_the_hold() {
-        let n = 6 * 48_000;
-        let a: Vec<f32> = noise(22, n).iter().map(|v| v * 0.3).collect();
-        let mic = delayed(&a, 45 * MS);
-        let mut al = Aligner::new();
-        let (mut oa, mut ob) = ([0.0; FRAME_SIZE], [0.0; FRAME_SIZE]);
-        for f in 0..n / FRAME_SIZE {
-            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            al.process(&mic[r.clone()], [&a[r], &[0.0; FRAME_SIZE]], [&mut oa, &mut ob]);
-        }
-        al.shift(30 * MS as i32);
-        let lead = al.lead[0].expect("lead measured");
-        assert!((lead - 75 * MS as i32).abs() <= 48, "lead {} ms after a 30 ms shift", lead as f32 / MS as f32);
+    fn no_hold_while_only_we_talk() {
+        assert_eq!(holds(0, 10), Vec::<usize>::new());
     }
 
     /// her: partner talking, ref louder; ours: mic louder. Returns the last
@@ -673,10 +343,4 @@ mod tests {
         assert!((l + 20.0).abs() < 1.0, "late {l} ms, want -20");
     }
 
-    #[test]
-    fn late_ref_is_negative() {
-        let n = 3 * 48_000;
-        let x: Vec<f32> = noise(16, n).iter().map(|v| v * 0.3).collect();
-        assert_near(estimate_after(&x, &delayed(&x, 8 * MS)), -8.0);
-    }
 }

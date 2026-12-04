@@ -964,24 +964,12 @@ impl AudioEngine {
                     link.partner_frame(&mut partner_frame);
                 }
                 partner_max = partner_frame.iter().fold(partner_max, |m, s| m.max(s.abs()));
-                let raw_mic: [f32; FRAME_SIZE] = mic_frame[..].try_into().unwrap();
-                let delta = mic_hold.process(&mut mic_frame, &partner_frame);
-                if delta != 0 {
-                    if let Some(p) = processor.as_mut() {
-                        p.shift(delta);
-                    }
-                    crate::live::event(format!("Mic held {:.0} ms so the partner's voice can be removed", mic_hold.hold_ms()), false);
-                }
-                if let (Some(lead), Some(p)) = (mic_hold.partner_lead(), processor.as_mut()) {
-                    p.set_partner_lead(lead);
-                }
-
                 let ref_available = ref_pipe.ref_cons.available().min(FRAME_SIZE);
                 ref_pipe.ref_cons.pop(&mut ref_frame[..ref_available]);
                 ref_frame[ref_available..].fill(0.0);
                 if let Some((files, left)) = rec.as_mut().filter(|r| r.1 > 0) {
                     use std::io::Write;
-                    for (f, x) in files.iter_mut().zip([&raw_mic[..], &ref_frame[..], &partner_frame[..]]) {
+                    for (f, x) in files.iter_mut().zip([&mic_frame[..], &ref_frame[..], &partner_frame[..]]) {
                         let _ = f.write_all(bytemuck_f32(x));
                     }
                     *left -= 1;
@@ -990,16 +978,11 @@ impl AudioEngine {
                     }
                 }
 
-                if ref_available == 0 && partner_frame.iter().all(|&s| s == 0.0) {
-                    // No far-end audio: pass through directly.
-                    out_frame.copy_from_slice(&mic_frame);
-                } else {
-                    processor.as_mut().unwrap().process_frame(
-                        &mic_frame,
-                        &ref_frame,
-                        &partner_frame,
-                        &mut out_frame,
-                    );
+                // Always processed, silent references too: the mic hold sits
+                // between the two cancellers and must not be skipped.
+                let moved = processor.as_mut().unwrap().process_frame(&mic_frame, &ref_frame, &partner_frame, &mut mic_hold, &mut out_frame);
+                if moved != 0 {
+                    crate::live::event(format!("Mic held {:.0} ms so the partner's voice can be removed", mic_hold.hold_ms()), false);
                 }
 
                 let sent = output_frame(aec_enabled, &mic_frame, &out_frame);
@@ -1012,18 +995,16 @@ impl AudioEngine {
                     let out_peak = sent.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
                     let partner_peak = std::mem::take(&mut partner_max);
                     println!(
-                        "[diag] frames={}, mic_peak={:.4}, out_peak={:.4}, partner_peak={:.4}, jitter_ms={:.1}, hold_ms={:.1}, align(est,lead)_ms={:?}, mic_buf={}, ref_buf={}, out_buf={}, ref_delay_ms={:?}",
+                        "[diag] frames={}, mic_peak={:.4}, out_peak={:.4}, partner_peak={:.4}, jitter_ms={:.1}, hold_ms={:.1}, mic_buf={}, ref_buf={}, out_buf={}",
                         frames_processed,
                         mic_peak,
                         out_peak,
                         partner_peak,
                         self.link.as_ref().map_or(0.0, |l| l.fill_ms()),
                         mic_hold.hold_ms(),
-                        processor.as_ref().map(|p| p.align_diag_ms()),
                         mc.cons.available(),
                         ref_pipe.ref_cons.available(),
                         out_prod.available(),
-                        processor.as_ref().map(|p| p.ref_delays_ms()),
                     );
                     last_report = Instant::now();
                 }

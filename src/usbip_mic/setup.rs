@@ -67,7 +67,7 @@ fn usbip(args: &[&str]) -> Result<String> {
 mod tests {
     use super::our_ports;
 
-    // `usbip port` on Vladimir's PC after the 0.4.1 update, 2026-12-04.
+    // `usbip port` on a test PC after the 0.4.1 update, 2026-12-04.
     const TWO: &str = "Imported USB devices
 ====================
 Port 01: device in use at Full Speed(12Mbps)

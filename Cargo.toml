@@ -1,6 +1,6 @@
 [package]
 name = "roommic"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 
 [dependencies]
@@ -36,6 +36,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Storage_EnhancedStorage",
 ]
 
 [features]

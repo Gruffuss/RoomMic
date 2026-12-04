@@ -3,100 +3,81 @@
 pub mod align;
 
 use anyhow::Result;
-use sonora::config::EchoCanceller;
+use sonora::config::{EchoCanceller, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// Frame size in samples at 48kHz (10ms).
 pub const FRAME_SIZE: usize = 480;
 /// Number of audio channels.
 pub const NUM_CHANNELS: usize = 1;
-/// Reference channels: speaker loopback and the partner's mic.
-pub const NUM_REF_CHANNELS: usize = 2;
 /// Sample rate in Hz.
 pub const SAMPLE_RATE: usize = 48_000;
 
+/// Two cancellers in series, one per reference: the speaker's echo first,
+/// then the partner's voice. Each finds its own delay. One canceller with
+/// both references follows one shared delay, and the two never share one:
+/// replayed on the live recording of 2026-12-04 (rec3) it removed 4.7 dB of
+/// the partner's voice, two in series 22.1 dB.
 pub struct AecProcessor {
-    apm: AudioProcessing,
-    render_buf: [Vec<f32>; NUM_REF_CHANNELS],
-    aligner: align::Aligner,
-    aligned: [Vec<f32>; NUM_REF_CHANNELS],
+    speaker: AudioProcessing,
+    partner: AudioProcessing,
+    render_out: Vec<f32>,
+    mid: Vec<f32>,
+}
+
+/// `high_pass`: only the first canceller filters; filtering twice cost the
+/// own voice (keeps_near_end_voice: 0.47 -> 0.50). `denoise`: WebRTC's noise
+/// suppressor, on the last canceller only: the mic is captured raw, without
+/// whatever Windows or its driver did to the hiss (his floor rose ~30 dB).
+fn canceller(high_pass: bool, denoise: bool) -> AudioProcessing {
+    let mono = StreamConfig::new(SAMPLE_RATE as u32, NUM_CHANNELS as u16);
+    AudioProcessing::builder()
+        .config(Config { echo_canceller: Some(EchoCanceller { enforce_high_pass_filtering: high_pass, ..Default::default() }), noise_suppression: denoise.then(NoiseSuppression::default), ..Default::default() })
+        .capture_config(mono)
+        .render_config(mono)
+        .build()
+}
+
+fn cancel(apm: &mut AudioProcessing, mic: &[f32], reference: &[f32], render_out: &mut [f32], out: &mut [f32]) {
+    if let Err(e) = apm.process_render_f32(&[reference], &mut [render_out]) {
+        eprintln!("[aec] process_render error: {e}");
+    }
+    if let Err(e) = apm.process_capture_f32(&[mic], &mut [&mut *out]) {
+        eprintln!("[aec] process_capture error: {e}");
+        out.copy_from_slice(mic);
+    }
 }
 
 impl AecProcessor {
-    /// Current delay added to each reference, in ms.
-    pub fn ref_delays_ms(&self) -> [f32; NUM_REF_CHANNELS] {
-        self.aligner.delays_ms()
-    }
-
-    /// The mic is now held `delta` samples longer: see `Aligner::shift`.
-    pub fn shift(&mut self, delta: i32) {
-        self.aligner.shift(delta);
-    }
-
-    /// The partner reference's lead, known from the hold controller.
-    pub fn set_partner_lead(&mut self, lead: i32) {
-        self.aligner.set_lead(1, lead);
-    }
-
-    pub fn align_diag_ms(&self) -> [(Option<f32>, Option<f32>); NUM_REF_CHANNELS] {
-        self.aligner.diag_ms()
-    }
-
     pub fn new() -> Result<Self> {
-        let stream_config = StreamConfig::new(SAMPLE_RATE as u32, NUM_CHANNELS as u16);
-        let render_config = StreamConfig::new(SAMPLE_RATE as u32, NUM_REF_CHANNELS as u16);
-        let config = Config {
-            echo_canceller: Some(EchoCanceller::default()),
-            ..Default::default()
-        };
-        let apm = AudioProcessing::builder()
-            .config(config)
-            .capture_config(stream_config)
-            .render_config(render_config)
-            .build();
         Ok(Self {
-            apm,
-            render_buf: [vec![0.0f32; FRAME_SIZE], vec![0.0f32; FRAME_SIZE]],
-            aligner: align::Aligner::new(),
-            aligned: [vec![0.0f32; FRAME_SIZE], vec![0.0f32; FRAME_SIZE]],
+            speaker: canceller(true, false),
+            partner: canceller(false, true),
+            render_out: vec![0.0; FRAME_SIZE],
+            mid: vec![0.0; FRAME_SIZE],
         })
     }
 
     /// Process one 10ms frame. All slices are exactly FRAME_SIZE samples.
     /// `speaker_ref` is the speaker loopback, `partner_ref` the partner's mic
     /// (zeros without a partner). Writes the echo-cancelled mic to `out`.
-    pub fn process_frame(
-        &mut self,
-        mic_frame: &[f32],
-        speaker_ref: &[f32],
-        partner_ref: &[f32],
-        out: &mut [f32],
-    ) {
-        // Even out the two references' leads, then feed them, one channel each.
-        let [a0, a1] = &mut self.aligned;
-        self.aligner.process(mic_frame, [speaker_ref, partner_ref], [a0.as_mut_slice(), a1.as_mut_slice()]);
-        let [b0, b1] = &mut self.render_buf;
-        if let Err(e) = self
-            .apm
-            .process_render_f32(&[a0.as_slice(), a1.as_slice()], &mut [b0.as_mut_slice(), b1.as_mut_slice()])
-        {
-            eprintln!("[aec] process_render error: {e}");
-        }
-
-        // Process near-end (microphone) signal — echo cancellation applied here.
-        if let Err(e) = self.apm.process_capture_f32(&[mic_frame], &mut [out]) {
-            eprintln!("[aec] process_capture error: {e}");
-            // Passthrough mic audio on error.
-            out.copy_from_slice(mic_frame);
-        }
+    /// The speaker's echo is removed before the hold: a hold that moves after
+    /// it shifts the echo path the speaker canceller learned, and its removal
+    /// fell for seconds (hold_change_keeps_speaker_removal: 12.1 dB).
+    /// Returns how far the hold just moved, in samples.
+    pub fn process_frame(&mut self, mic_frame: &[f32], speaker_ref: &[f32], partner_ref: &[f32], hold: &mut align::MicHold, out: &mut [f32]) -> i32 {
+        cancel(&mut self.speaker, mic_frame, speaker_ref, &mut self.render_out, &mut self.mid);
+        let moved = hold.process(mic_frame, &mut self.mid, partner_ref);
+        cancel(&mut self.partner, &self.mid, partner_ref, &mut self.render_out, out);
+        moved
     }
 }
 
 #[cfg(test)]
 mod tests {
     /// Diagnostic replay of a ROOMMIC_RECORD folder through the engine's path
-    /// (measured hold, aligner, canceller); not a regression test.
-    /// ROOMMIC_REPLAY=<dir> [FIXED_HOLD_MS=<ms>] cargo test --release replay_recording -- --ignored --nocapture
+    /// (measured hold, the two cancellers); not a regression test.
+    /// ROOMMIC_REPLAY=<dir> cargo test --release replay_recording -- --ignored --nocapture
     #[test]
     #[ignore]
     fn replay_recording() {
@@ -104,35 +85,32 @@ mod tests {
         let load = |n: &str| -> Vec<f32> {
             std::fs::read(dir.join(format!("{n}.f32"))).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
         };
-        let fixed = std::env::var("FIXED_HOLD_MS").ok().map(|v| v.parse::<usize>().unwrap() * 48);
         let (raw, spk, par) = (load("mic"), load("speaker"), load("partner"));
         let n = raw.len().min(spk.len()).min(par.len()) / FRAME_SIZE;
         let mut p = AecProcessor::new().unwrap();
         let mut hold = align::MicHold::new();
-        let mut fixed_buf: std::collections::VecDeque<f32> = std::iter::repeat_n(0.0, fixed.unwrap_or(0)).collect();
-        let (mut mic, mut out) = (vec![0.0f32; FRAME_SIZE], vec![0.0f32; FRAME_SIZE]);
+        let mut out = vec![0.0f32; FRAME_SIZE];
         let db = |e: f64| 10.0 * (e / 48000.0 + 1e-20).log10();
         let (mut e_raw, mut e_in, mut e_out, mut e_par) = (0.0f64, 0.0, 0.0, 0.0);
         let (mut her, mut his) = (Vec::new(), Vec::new());
+        // DUMP=1: the held mic (speaker removed) and the output, next to the recording.
+        let mut dump = std::env::var_os("DUMP").map(|_| {
+            ["held.f32", "out.f32"].map(|n| std::io::BufWriter::new(std::fs::File::create(dir.join(n)).unwrap()))
+        });
         for f in 0..n {
             let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            mic.copy_from_slice(&raw[r.clone()]);
-            if fixed.is_some() {
-                fixed_buf.extend(mic.iter());
-                for d in mic.iter_mut() { *d = fixed_buf.pop_front().unwrap(); }
-            } else {
-                let delta = hold.process(&mut mic, &par[r.clone()]);
-                if delta != 0 {
-                    p.shift(delta);
-                    println!("{:6.1}s hold -> {:.1} ms", f as f32 / 100.0, hold.hold_ms());
-                }
-                if let Some(lead) = hold.partner_lead() {
-                    p.set_partner_lead(lead);
+            if p.process_frame(&raw[r.clone()], &spk[r.clone()], &par[r.clone()], &mut hold, &mut out) != 0 {
+                println!("{:6.1}s hold -> {:.1} ms", f as f32 / 100.0, hold.hold_ms());
+            }
+            let mic = &p.mid;
+            if let Some([h, o]) = dump.as_mut() {
+                use std::io::Write;
+                for (w, x) in [(h, mic), (o, &out)] {
+                    for v in x.iter() { w.write_all(&v.to_le_bytes()).unwrap(); }
                 }
             }
-            p.process_frame(&mic, &spk[r.clone()], &par[r.clone()], &mut out);
             let en = |x: &[f32]| x.iter().map(|&v| (v * v) as f64).sum::<f64>();
-            e_raw += en(&raw[r.clone()]); e_in += en(&mic); e_out += en(&out); e_par += en(&par[r]);
+            e_raw += en(&raw[r.clone()]); e_in += en(mic); e_out += en(&out); e_par += en(&par[r]);
             if f % 100 == 99 {
                 let (m, pp, removed) = (db(e_raw), db(e_par), db(e_in) - db(e_out));
                 if pp - m > 3.0 { her.push(removed); } else if m - pp > 3.0 { his.push(removed); }
@@ -152,7 +130,7 @@ mod tests {
                 let med = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); if v.is_empty() { f64::NAN } else { v[v.len() / 2] } };
         println!("her windows {}: removed median {:.1} dB", her.len(), med(&mut her));
         println!("his windows {}: removed median {:.1} dB (his voice must stay: low is good)", his.len(), med(&mut his));
-        println!("final hold {:.1} ms, align (est,lead) ms: {:?}", hold.hold_ms(), p.align_diag_ms());
+        println!("final hold {:.1} ms", hold.hold_ms());
     }
 
     use super::*;
@@ -180,13 +158,7 @@ mod tests {
 
     /// Runs the processor frame by frame and returns its output.
     fn run(mic: &[f32], speaker: &[f32], partner: &[f32]) -> Vec<f32> {
-        let mut p = AecProcessor::new().unwrap();
-        let mut out = vec![0f32; mic.len()];
-        for f in 0..mic.len() / FRAME_SIZE {
-            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
-            p.process_frame(&mic[r.clone()], &speaker[r.clone()], &partner[r.clone()], &mut out[r]);
-        }
-        out
+        run_held(mic, speaker, partner).0
     }
 
     fn db_below(mic: &[f32], out: &[f32], last_secs: usize) -> f64 {
@@ -220,7 +192,7 @@ mod tests {
         let sec = |i: usize| i / SAMPLE_RATE;
         let p: Vec<f32> = noise(3, n).iter().enumerate().map(|(i, v)| if sec(i) < 8 || sec(i) >= 10 { v * 0.3 } else { 0.0 }).collect();
         let s: Vec<f32> = noise(4, n).iter().enumerate().map(|(i, v)| if sec(i) < 10 { v * 0.3 } else { 0.0 }).collect();
-        // Equal leads: sonora shares one delay estimate (mismatch is Task 4's aligner).
+        // Equal leads here; different leads: cancels_mismatched_delays.
         let (dp, ds) = (delayed(&p, 10 * MS), delayed(&s, 10 * MS));
         let mic: Vec<f32> = dp.iter().zip(&ds).map(|(a, b)| 0.3 * a + 0.3 * b).collect();
         let out = run(&mic, &s, &p);
@@ -231,10 +203,12 @@ mod tests {
         }
     }
 
-    /// The speaker echo leads by 45 ms, the partner's by 3 ms: far apart for
-    /// sonora's one shared delay estimate until the aligner evens them out.
+    /// The speaker echo leads by 45 ms, the partner's by 3 ms; each canceller
+    /// finds its own. 33.8 dB on this steady noise (the old shared canceller
+    /// with an aligner: 53.3); on the live recordings two in series won.
+    /// Bar: what two in series reach here, so a loss shows.
     #[test]
-    fn aligned_cancels_mismatched_delays() {
+    fn cancels_mismatched_delays() {
         let n = 15 * SAMPLE_RATE;
         let sec = |i: usize| i / SAMPLE_RATE;
         let s: Vec<f32> = noise(7, n).iter().enumerate().map(|(i, v)| if sec(i) < 13 { v * 0.3 } else { 0.0 }).collect();
@@ -245,15 +219,74 @@ mod tests {
         for (name, from, to) in [("both", 11, 13), ("partner only", 13, 15)] {
             let r = from * SAMPLE_RATE + SAMPLE_RATE / 4..to * SAMPLE_RATE;
             let db = 10.0 * (energy(&mic[r.clone()]) / energy(&out[r])).log10();
-            assert!(db >= 45.0, "{name}: only {db:.1} dB below the mic");
+            assert!(db >= 32.0, "{name}: only {db:.1} dB below the mic");
         }
+    }
+
+    /// The engine's path: the measured mic hold, then the cancellers.
+    fn run_held(mic: &[f32], speaker: &[f32], partner: &[f32]) -> (Vec<f32>, Vec<usize>) {
+        let mut p = AecProcessor::new().unwrap();
+        let mut hold = align::MicHold::new();
+        let mut out = vec![0f32; mic.len()];
+        let mut moved = Vec::new();
+        for f in 0..mic.len() / FRAME_SIZE {
+            let r = f * FRAME_SIZE..(f + 1) * FRAME_SIZE;
+            if p.process_frame(&mic[r.clone()], &speaker[r.clone()], &partner[r.clone()], &mut hold, &mut out[r]) != 0 {
+                moved.push(f * FRAME_SIZE);
+            }
+        }
+        (out, moved)
+    }
+
+    /// The speaker plays throughout; the partner talks from 6 to 8 s, which
+    /// moves the mic hold. The speaker's echo path did not change, so its
+    /// removal must not fall after the hold moves. Live (rec-noraw, 22-26 s)
+    /// the hold went 0 -> 100 ms and speaker removal fell for about 4 s.
+    #[test]
+    fn hold_change_keeps_speaker_removal() {
+        let n = 10 * SAMPLE_RATE;
+        let sec = |i: usize| i / SAMPLE_RATE;
+        let s: Vec<f32> = noise(9, n).iter().map(|v| v * 0.3).collect();
+        let p: Vec<f32> = noise(10, n).iter().enumerate().map(|(i, v)| if (6..8).contains(&sec(i)) { v * 0.5 } else { 0.0 }).collect();
+        // Her voice reaches the mic 5 ms after she spoke, her copy 60 ms after.
+        let (ds, dp) = (delayed(&s, 20 * MS), delayed(&p, 5 * MS));
+        let mic: Vec<f32> = ds.iter().zip(&dp).map(|(a, b)| 0.2 * a + 0.5 * b).collect();
+        let (out, moved) = run_held(&mic, &s, &delayed(&p, 60 * MS));
+        assert!(!moved.is_empty(), "the hold never moved");
+        let r = 8 * SAMPLE_RATE + SAMPLE_RATE / 4..9 * SAMPLE_RATE;
+        let db = 10.0 * (energy(&mic[r.clone()]) / energy(&out[r])).log10();
+        assert!(db >= 30.0, "speaker only {db:.1} dB below the mic after the hold moved at {:?}", moved);
+    }
+
+    /// A raw mic's steady hiss (RAW capture: his Trust mic's floor rose about
+    /// 30 dB) must come out well below the mic between words, with no echo.
+    #[test]
+    fn suppresses_steady_hiss() {
+        let n = 8 * SAMPLE_RATE;
+        let hiss = noise(11, n);
+        let v = noise(12, n);
+        let mic: Vec<f32> = (0..n).map(|i| 0.01 * hiss[i] + if (i / SAMPLE_RATE) % 2 == 0 { 0.3 * v[i] } else { 0.0 }).collect();
+        let out = run(&mic, &vec![0.0; n], &vec![0.0; n]);
+        let r = 7 * SAMPLE_RATE + SAMPLE_RATE / 4..8 * SAMPLE_RATE;
+        let db = 10.0 * (energy(&mic[r.clone()]) / energy(&out[r])).log10();
+        assert!(db >= 10.0, "hiss only {db:.1} dB below the mic");
     }
 
     #[test]
     fn keeps_near_end_voice() {
         let n = 16 * SAMPLE_RATE;
         let p = noise(5, n);
-        let v = noise(6, n);
+        // Speech-like, not steady noise: the noise suppressor removes steady
+        // noise by design (0.231 kept); on real speech it changed his voice
+        // by -0.2 dB (rec-noraw) and 0.0 dB (rec4).
+        // A 150 Hz voice with 20 harmonics, in 5 Hz syllables.
+        let v: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let tau = 2.0 * std::f32::consts::PI;
+                (1..=20).map(|k| (tau * 150.0 * k as f32 * t).sin() / k as f32).sum::<f32>() * (tau * 2.5 * t).sin().abs()
+            })
+            .collect();
         // Seconds 0-1 of every 4: partner talks; seconds 2-3: own voice only.
         let gate = |i: usize, on_first_half: bool| ((i / SAMPLE_RATE) % 4 < 2) == on_first_half;
         let p: Vec<f32> = (0..n).map(|i| if gate(i, true) { 0.3 * p[i] } else { 0.0 }).collect();
@@ -264,6 +297,7 @@ mod tests {
         // The last own-voice stretch: seconds 14-15.
         let r = 14 * SAMPLE_RATE + SAMPLE_RATE / 4..16 * SAMPLE_RATE;
         let kept = energy(&out[r.clone()]) / energy(&v[r]);
-        assert!(kept >= 0.5, "kept only {kept:.2} of the own voice");
+        // With the noise suppressor 0.848, without 0.939 (-0.44 dB).
+        assert!(kept >= 0.80, "kept only {kept:.3} of the own voice");
     }
 }
