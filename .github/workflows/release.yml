@@ -15,11 +15,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Gather driver, tools and runtime
+      - name: Fetch driver, tools and runtime
         shell: pwsh
-        run: |
-          ./installer/gather.ps1
-          Get-ChildItem resources/bundle -File | Get-FileHash | Format-Table Hash, @{n='File';e={Split-Path $_.Path -Leaf}} -AutoSize
+        run: ./installer/fetch.ps1
       # Tests first; then the setup in the normal target folder, which rust-cache saves.
       - run: cargo test --release --locked
       - run: cargo build --release --locked --features bundle
