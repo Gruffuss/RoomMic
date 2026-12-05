@@ -610,6 +610,9 @@ impl AudioEngine {
             let st = self.state.lock().unwrap();
             crate::aec::Cleanup::new(st.noise, st.auto_volume)
         };
+        // The mic's Windows volume: read every frame for the cancellers and AGC2, set by AGC2.
+        // Keyed by the mic id it was opened for, so a mic without one is not reopened every frame.
+        let mut mic_volume: (Option<String>, Option<device::MicVolume>) = (None, None);
         // What TrayState last showed, so the lock is taken only on a change.
         let mut published = (true, false);
 
@@ -997,13 +1000,22 @@ impl AudioEngine {
 
                 // Always processed, silent references too: the mic hold sits
                 // between the two cancellers and must not be skipped.
+                if mic_volume.0 != mic_id {
+                    mic_volume = (mic_id.clone(), mic_id.as_deref().and_then(|id| device::MicVolume::open(id).ok()));
+                }
+                let level = mic_volume.1.as_ref().and_then(|m| m.get());
+                if let Some(v) = level {
+                    processor.as_mut().unwrap().set_mic_volume(v);
+                }
                 let moved = processor.as_mut().unwrap().process_frame(&mic_frame, &ref_frame, &partner_frame, &mut mic_hold, &mut out_frame);
                 if moved != 0 {
                     crate::live::event(format!("Mic held {:.0} ms so the partner's voice can be removed", mic_hold.hold_ms()), false);
                 }
 
                 if aec_enabled {
-                    cleanup.process(&mut out_frame);
+                    if let (Some(next), Some(m)) = (cleanup.process(&mut out_frame, level), &mic_volume.1) {
+                        m.set(next);
+                    }
                 }
                 let sent = output_frame(aec_enabled, &mic_frame, &out_frame);
                 out_prod.push(sent);

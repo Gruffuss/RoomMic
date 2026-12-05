@@ -1,6 +1,6 @@
 // Persistent settings stored next to the executable as key=value lines:
 // mic, speaker, output (device ids), self_id, partner_id, partner_name,
-// auto_volume (1 or 0), noise (0-4: off, low, moderate, high, very high).
+// auto_volume (1 or 0), noise (0-5: off, low, moderate, high, very high, RNNoise).
 // Each save rewrites only its own keys and keeps the rest.
 
 use std::collections::BTreeMap;

@@ -50,10 +50,10 @@ Activity source:    USB streaming alt settings or WASAPI cable session callbacks
 | `src/partner/jitter.rs` | Partner audio buffer: sequence placement, adaptive resampling against clock drift |
 | `src/partner/link.rs` | LAN discovery (Hello broadcast), pairing, raw-mic streaming, online/offline |
 | `src/aec/align.rs` | Measures each reference's delay against the mic and delays each so both lead equally (sonora shares one delay estimate) |
-| `src/aec/mod.rs` | `AecProcessor` wrapping `sonora::AudioProcessing` |
+| `src/aec/mod.rs` | `AecProcessor` wrapping `sonora::AudioProcessing`; `tuned_aec3()` holds the AEC3 tuning both cancellers run |
+| `src/aec/speaker_stage.rs` | Tests only: the speaker canceller on its own, its known-answer case (word starts, quiet end of the voice, echo left) and replays of AEC3 tunings V0-V5 |
 | `src/sync/mod.rs` | `AudioRingBuf` — SPSC ring buffer wrapper |
 | `build.rs` | Embeds the icons in `resources/app.rc` via `embed-resource`: `app.ico` (1, echo on), `idle.ico` (2), `echo-off.ico` (3); `resources/make_icons.py` draws them. The tray icon switches between them with the engine's state (`tray::show_state`) |
-| `vendor/sonora-aec3/` | Local fork of `sonora-aec3` (v0.1.0) with off-by-one fix in `adaptive_fir_filter.rs::update_size` |
 
 ## CLI Usage
 
@@ -94,7 +94,8 @@ Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/), select **CABLE In
 - All audio conversion handles both f32 and i16 PCM formats, with mono mixdown and naive linear resampling when device sample rate != 48kHz.
 - The `sonora` crate is the AEC engine (pure Rust WebRTC AEC3 port).
 - Loopback capture uses WASAPI's built-in loopback mode — no extra virtual device needed for capturing speaker output.
-- `vendor/sonora-aec3` is a local fork of `sonora-aec3` v0.1.0 pinned via `[patch.crates-io]` in `Cargo.toml`. The only change is a guard in `AdaptiveFirFilter::update_size()` (`adaptive_fir_filter.rs`) preventing `zero_filter` from being called with `old_size > new_size`, which caused a slice-index panic after ~37,000 frames (~6 minutes) of continuous AEC use. The upstream bug is a floating-point rounding issue in the partition-count interpolation that can produce a smaller `current_size_partitions` than `old_size` on a size-shrink step.
+- **AEC3 tuning**: both cancellers run AEC3's default plus WebRTC's own newest-mode values for the suppressor's gain dynamics and near-end reaction (max_inc_factor 100, max_dec_factor_lf 0, dominant near-end trigger 2 blocks; `NeuralResidualEchoEstimatorImpl::AdjustConfig`, webrtc e10cd19640), set in `tuned_aec3()` in `src/aec/mod.rs` and passed through sonora's `echo_canceller3_config`. `speaker_tuning_keeps_word_starts` is the known-answer test for the speaker canceller.
+- `sonora` is used as released (0.3.x from crates.io, no local fork). Until 0.4.4 the app carried a patched `sonora-aec3` 0.1.0 in `vendor/` for a filter-shrink panic that `sonora` 0.2.0 fixed upstream.
 
 ## Known Issues
 

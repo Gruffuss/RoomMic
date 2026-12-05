@@ -175,8 +175,6 @@ resources/
   idle.ico             # Tray icon while nothing records
   echo-off.ico         # Tray icon while recording with echo cancellation off
   app.rc               # Windows resource script
-vendor/
-  sonora-aec3/         # Patched fork of sonora-aec3 (off-by-one fix in adaptive_fir_filter.rs)
 ```
 
 ## Technical Details
@@ -261,6 +259,6 @@ You can delete `roommic.cfg` to reset all devices to auto-detect.
 - RoomMic began as a fork of [DeviesVi/rust-aec](https://github.com/DeviesVi/rust-aec), the original Windows echo canceller.
 - [Virtual-Cables](https://github.com/tarekwasfy01/Virtual-Cables) provided the USB/IP server and USB audio device ported to RoomMic.
 - [usbip-win2](https://github.com/vadimgrn/usbip-win2) provides the bundled Windows USB/IP driver and tools.
-- [sonora](https://crates.io/crates/sonora) provides the Rust port of WebRTC AEC3. RoomMic uses a patched copy of `sonora-aec3` in `vendor/sonora-aec3`.
+- [sonora](https://crates.io/crates/sonora) provides the Rust port of WebRTC AEC3.
 
 See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for the full licence notices.

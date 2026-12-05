@@ -178,6 +178,30 @@ pub fn open_device_by_id(id: &str) -> Result<IMMDevice> {
 }
 
 /// Returns true if the device name looks like a virtual audio cable.
+/// A capture device's Windows volume as WebRTC counts it, 0-255 over the scalar 0-1
+/// (as Chrome maps it on Windows).
+pub struct MicVolume {
+    vol: windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
+}
+
+impl MicVolume {
+    pub fn open(id: &str) -> Result<Self> {
+        let vol = unsafe { open_device_by_id(id)?.Activate(CLSCTX_ALL, None)? };
+        Ok(Self { vol })
+    }
+
+    pub fn get(&self) -> Option<i32> {
+        unsafe { self.vol.GetMasterVolumeLevelScalar() }.ok().map(|s| (s * 255.0).round() as i32)
+    }
+
+    pub fn set(&self, level: i32) {
+        let scalar = level.clamp(0, 255) as f32 / 255.0;
+        if let Err(e) = unsafe { self.vol.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) } {
+            eprintln!("[mic] could not set the mic volume: {e}");
+        }
+    }
+}
+
 pub fn is_virtual_cable(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("cable")
