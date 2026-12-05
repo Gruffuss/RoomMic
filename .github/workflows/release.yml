@@ -1,8 +1,11 @@
 name: Release
 
+# One job. Every push to the main line and every pull request is tested and built. A push to the
+# main line whose Cargo.toml version has no release yet is also published, with its tag.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -29,7 +32,9 @@ jobs:
         with:
           name: RoomMic-setup
           path: dist/RoomMic-setup.exe
-      - if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish this version if it has no release yet
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create ${{ github.ref_name }} dist/RoomMic-setup.exe --title "RoomMic ${{ github.ref_name }}" --generate-notes
+        run: ./installer/publish.ps1
